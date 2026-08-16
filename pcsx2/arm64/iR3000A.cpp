@@ -108,6 +108,188 @@ static bool IsBlockEnd(u32 code)
 	}
 }
 
+// r0 is hardwired to zero on MIPS: reads yield zero and writes are discarded.
+static void recEmitLoadGPR(const a64::Register& dst, const a64::Register& base, u32 reg)
+{
+	if (reg == 0)
+		armAsm->Mov(dst, a64::wzr);
+	else
+		armAsm->Ldr(dst, a64::MemOperand(base, reg * sizeof(u32)));
+}
+
+static void recEmitStoreGPR(const a64::Register& src, const a64::Register& base, u32 reg)
+{
+	if (reg != 0)
+		armAsm->Str(src, a64::MemOperand(base, reg * sizeof(u32)));
+}
+
+bool iopRecEmitNativeOp(u32 code)
+{
+	const u32 op = code >> 26;
+	const u32 rs = (code >> 21) & 0x1F;
+	const u32 rt = (code >> 16) & 0x1F;
+	const u32 rd = (code >> 11) & 0x1F;
+	const u32 shamt = (code >> 6) & 0x1F;
+	const u32 funct = code & 0x3F;
+	const u32 imm = code & 0xFFFF;
+	const s32 simm = static_cast<s16>(imm);
+
+	const a64::Register& base = RXARG3;
+	const a64::Register& lhs = RWARG1;
+	const a64::Register& rhs = RWARG2;
+
+	switch (op)
+	{
+		case 0x00: // SPECIAL
+		{
+			switch (funct)
+			{
+				case 0x00: // SLL
+				case 0x02: // SRL
+				case 0x03: // SRA
+				{
+					if (rd == 0)
+						return true; // NOP, and every shift of r0 is one too.
+
+					armMoveAddressToReg(base, psxRegs.GPR.r);
+					recEmitLoadGPR(lhs, base, rt);
+					if (funct == 0x00)
+						armAsm->Lsl(lhs, lhs, shamt);
+					else if (funct == 0x02)
+						armAsm->Lsr(lhs, lhs, shamt);
+					else
+						armAsm->Asr(lhs, lhs, shamt);
+					recEmitStoreGPR(lhs, base, rd);
+					return true;
+				}
+
+				case 0x04: // SLLV
+				case 0x06: // SRLV
+				case 0x07: // SRAV
+				{
+					if (rd == 0)
+						return true;
+
+					armMoveAddressToReg(base, psxRegs.GPR.r);
+					recEmitLoadGPR(lhs, base, rt);
+					recEmitLoadGPR(rhs, base, rs);
+					// AArch64 variable shifts already take the amount modulo 32
+					// for a 32-bit operand, which is exactly MIPS' behaviour.
+					if (funct == 0x04)
+						armAsm->Lsl(lhs, lhs, rhs);
+					else if (funct == 0x06)
+						armAsm->Lsr(lhs, lhs, rhs);
+					else
+						armAsm->Asr(lhs, lhs, rhs);
+					recEmitStoreGPR(lhs, base, rd);
+					return true;
+				}
+
+				case 0x21: // ADDU
+				case 0x23: // SUBU
+				case 0x24: // AND
+				case 0x25: // OR
+				case 0x26: // XOR
+				case 0x27: // NOR
+				case 0x2A: // SLT
+				case 0x2B: // SLTU
+				{
+					if (rd == 0)
+						return true;
+
+					armMoveAddressToReg(base, psxRegs.GPR.r);
+					recEmitLoadGPR(lhs, base, rs);
+					recEmitLoadGPR(rhs, base, rt);
+
+					switch (funct)
+					{
+						case 0x21: armAsm->Add(lhs, lhs, rhs); break;
+						case 0x23: armAsm->Sub(lhs, lhs, rhs); break;
+						case 0x24: armAsm->And(lhs, lhs, rhs); break;
+						case 0x25: armAsm->Orr(lhs, lhs, rhs); break;
+						case 0x26: armAsm->Eor(lhs, lhs, rhs); break;
+						case 0x27:
+							armAsm->Orr(lhs, lhs, rhs);
+							armAsm->Mvn(lhs, lhs);
+							break;
+						case 0x2A:
+							armAsm->Cmp(lhs, rhs);
+							armAsm->Cset(lhs, a64::lt);
+							break;
+						case 0x2B:
+							armAsm->Cmp(lhs, rhs);
+							armAsm->Cset(lhs, a64::lo);
+							break;
+						default: break;
+					}
+
+					recEmitStoreGPR(lhs, base, rd);
+					return true;
+				}
+
+				default:
+					return false;
+			}
+		}
+
+		// ADDI (0x08) is deliberately absent: it traps on signed overflow.
+		case 0x09: // ADDIU
+		case 0x0A: // SLTI
+		case 0x0B: // SLTIU
+		case 0x0C: // ANDI
+		case 0x0D: // ORI
+		case 0x0E: // XORI
+		{
+			if (rt == 0)
+				return true;
+
+			armMoveAddressToReg(base, psxRegs.GPR.r);
+			recEmitLoadGPR(lhs, base, rs);
+
+			switch (op)
+			{
+				case 0x09: armAsm->Add(lhs, lhs, simm); break;
+
+				// SLTI/SLTIU both sign-extend the immediate; only the comparison
+				// differs, so SLTIU compares a sign-extended value as unsigned.
+				case 0x0A:
+					armAsm->Mov(rhs, simm);
+					armAsm->Cmp(lhs, rhs);
+					armAsm->Cset(lhs, a64::lt);
+					break;
+				case 0x0B:
+					armAsm->Mov(rhs, static_cast<u32>(simm));
+					armAsm->Cmp(lhs, rhs);
+					armAsm->Cset(lhs, a64::lo);
+					break;
+
+				// The logical immediates are zero-extended, not sign-extended.
+				case 0x0C: armAsm->And(lhs, lhs, imm); break;
+				case 0x0D: armAsm->Orr(lhs, lhs, imm); break;
+				case 0x0E: armAsm->Eor(lhs, lhs, imm); break;
+				default: break;
+			}
+
+			recEmitStoreGPR(lhs, base, rt);
+			return true;
+		}
+
+		case 0x0F: // LUI
+		{
+			if (rt == 0)
+				return true;
+
+			armMoveAddressToReg(base, psxRegs.GPR.r);
+			armAsm->Mov(lhs, imm << 16);
+			recEmitStoreGPR(lhs, base, rt);
+			return true;
+		}
+
+		default:
+			return false;
+	}
+}
+
 // execI() applies this before executing the instruction at 0x1630. Compiled code
 // calls it only for that exact pc, so the check costs nothing everywhere else.
 static void iopIrxHackCheck()
@@ -122,11 +304,6 @@ static void recEmitInstruction(u32 pc, u32 code)
 	if (pc == 0x1630)
 		armEmitCall(reinterpret_cast<const void*>(&iopIrxHackCheck));
 
-	// psxRegs.code = code
-	armAsm->Mov(RWARG1, code);
-	armMoveAddressToReg(RXARG2, &psxRegs.code);
-	armAsm->Str(RWARG1, a64::MemOperand(RXARG2));
-
 	// psxRegs.pc = pc + 4. Handlers read this as the delay slot address, and
 	// doBranch() executes the delay slot itself, so a branch handler leaves pc at
 	// its final target.
@@ -138,6 +315,16 @@ static void recEmitInstruction(u32 pc, u32 code)
 	armMoveAddressToReg(RXARG2, &psxRegs.cycle);
 	armAsm->Ldr(RWARG1, a64::MemOperand(RXARG2));
 	armAsm->Add(RWARG1, RWARG1, 1);
+	armAsm->Str(RWARG1, a64::MemOperand(RXARG2));
+
+	// Instructions with a native implementation never read psxRegs.code, so the
+	// store and the call both disappear for them.
+	if (iopRecEmitNativeOp(code))
+		return;
+
+	// psxRegs.code = code
+	armAsm->Mov(RWARG1, code);
+	armMoveAddressToReg(RXARG2, &psxRegs.code);
 	armAsm->Str(RWARG1, a64::MemOperand(RXARG2));
 
 	// psxBSC[op]()

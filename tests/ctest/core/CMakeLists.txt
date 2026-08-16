@@ -11,6 +11,8 @@ if(ARCH_ARM64)
 		arm64/codegen_tests.h
 		arm64/codegen_tests_main.cpp
 		arm64/execution_tests.cpp
+		arm64/iop_recompiler_tests.cpp
+		arm64/jit_test_buffer.h
 	)
 endif()
 

@@ -1,0 +1,19 @@
+// SPDX-FileCopyrightText: 2002-2026 PCSX2 Dev Team
+// SPDX-License-Identifier: GPL-3.0
+
+#pragma once
+
+#include "common/Pcsx2Defs.h"
+
+/// Emits a native ARM64 implementation of `code` into the block currently being
+/// assembled, and returns true. Returns false without emitting anything when the
+/// opcode has no native implementation yet, in which case the caller falls back
+/// to calling the interpreter's handler.
+///
+/// Only instructions that cannot fault, trap, or redirect control flow are
+/// handled here -- ADD/ADDI/SUB are excluded because they trap on overflow, and
+/// loads and stores because they go through the IOP memory handlers.
+///
+/// Exposed for the differential tests, which drive it directly rather than
+/// through a compiled block.
+bool iopRecEmitNativeOp(u32 code);
