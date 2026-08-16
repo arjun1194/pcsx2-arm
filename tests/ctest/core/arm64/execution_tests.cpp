@@ -1,0 +1,264 @@
+// SPDX-FileCopyrightText: 2002-2026 PCSX2 Dev Team
+// SPDX-License-Identifier: GPL-3.0+
+
+// Encoding tests (codegen_tests_main.cpp) assert on the bytes the ARM64 helpers
+// emit. These assert on what those bytes *do*: the code is generated into real
+// JIT memory through armStartBlock()/armEndBlock() and then called.
+//
+// That covers the parts an encoding test cannot reach -- W^X toggling, cache
+// maintenance, whether the prologue/epilogue pair actually balances, and whether
+// a materialised address is the address that was asked for. On ARM64 the
+// instruction cache is not coherent with the data cache, so "the right bytes are
+// in memory" and "the right instructions execute" are genuinely different claims.
+
+#include "arm64/AsmHelpers.h"
+
+#include "common/HostSys.h"
+#include "common/Pcsx2Defs.h"
+
+#include <gtest/gtest.h>
+
+#include <cstring>
+
+namespace a64 = vixl::aarch64;
+
+namespace
+{
+	// A slab of executable memory, mapped the same way SysMemory maps the
+	// recompiler code region so that the tests exercise the real mechanism.
+	class JitBuffer
+	{
+	public:
+		static constexpr size_t SIZE = __pagesize * 4;
+
+		bool Allocate()
+		{
+			m_area = SharedMemoryMappingArea::Create(SIZE, true);
+			if (!m_area)
+				return false;
+
+			m_ptr = m_area->Map(nullptr, 0, m_area->BasePointer(), SIZE, PageAccess_Any());
+			return (m_ptr != nullptr);
+		}
+
+		~JitBuffer()
+		{
+			if (m_ptr)
+				m_area->Unmap(m_ptr, SIZE, false);
+		}
+
+		u8* Ptr() const { return m_ptr; }
+
+	private:
+		std::unique_ptr<SharedMemoryMappingArea> m_area;
+		u8* m_ptr = nullptr;
+	};
+
+	// Generates a block with `emit` and returns it as a callable.
+	template <typename Fn>
+	Fn Generate(JitBuffer& buffer, void (*emit)())
+	{
+		armSetAsmPtr(buffer.Ptr(), JitBuffer::SIZE, nullptr);
+		u8* const code = armStartBlock();
+		emit();
+		armEndBlock();
+
+		// armSetAsmPtr() asserts nothing is mid-block, and advances on each block;
+		// tests generate one block each, so reset the cursor for the next one.
+		return reinterpret_cast<Fn>(code);
+	}
+
+	int TestCallee(int a, int b)
+	{
+		return a + b;
+	}
+
+	u32 s_load_target = 0xDEADBEEFu;
+
+	// Fixture so a failure to obtain JIT memory is reported once, clearly, rather
+	// than as a crash inside generated code.
+	class ArmExecutionTest : public ::testing::Test
+	{
+	protected:
+		void SetUp() override
+		{
+			if (!m_buffer.Allocate())
+				GTEST_SKIP() << "Host did not provide JIT memory; skipping execution tests.";
+		}
+
+		JitBuffer m_buffer;
+	};
+} // namespace
+
+TEST_F(ArmExecutionTest, GeneratedCodeRuns)
+{
+	// The narrowest possible claim: bytes written through the block API are
+	// reachable, cache-coherent, and execute.
+	const auto fn = Generate<int (*)()>(m_buffer, []() {
+		armAsm->Mov(RWRET, 42);
+		armAsm->Ret();
+	});
+
+	EXPECT_EQ(fn(), 42);
+}
+
+TEST_F(ArmExecutionTest, StackFrameBalances)
+{
+	// A prologue/epilogue that does not balance corrupts SP or loses LR, and the
+	// return goes somewhere arbitrary. Encoding tests pin the instructions; only
+	// running them proves the pair agrees.
+	const auto fn = Generate<int (*)()>(m_buffer, []() {
+		armBeginStackFrame(false);
+		armAsm->Mov(a64::w19, 42);
+		armAsm->Mov(RWRET, a64::w19);
+		armEndStackFrame(false);
+		armAsm->Ret();
+	});
+
+	EXPECT_EQ(fn(), 42);
+}
+
+TEST_F(ArmExecutionTest, StackFrameBalancesWithFPRs)
+{
+	const auto fn = Generate<int (*)()>(m_buffer, []() {
+		armBeginStackFrame(true);
+		armAsm->Mov(RWRET, 42);
+		armEndStackFrame(true);
+		armAsm->Ret();
+	});
+
+	EXPECT_EQ(fn(), 42);
+}
+
+TEST_F(ArmExecutionTest, StackFramePreservesCalleeSavedRegisters)
+{
+	// AAPCS64 requires x19-x28 to survive a call. Nested frames keep the check
+	// entirely inside generated code: the outer frame protects the C++ caller's
+	// registers, and the inner one is the pair actually under test.
+	// Each register gets a *distinct* seed. Using one shared value would let a
+	// register restored from the wrong stack slot still compare equal, which makes
+	// the test pass against a broken epilogue.
+	const auto fn = Generate<int (*)()>(m_buffer, []() {
+		armBeginStackFrame(false);
+
+		for (int i = 19; i <= 28; i++)
+			armAsm->Mov(armWRegister(i), 0x100 + i);
+
+		armBeginStackFrame(false);
+		for (int i = 19; i <= 28; i++)
+			armAsm->Mov(armWRegister(i), 0xBADBEEF);
+		armEndStackFrame(false);
+
+		// Accumulate the difference from each expected value, so any register that
+		// came back from the wrong slot leaves a non-zero result.
+		armAsm->Mov(RWRET, a64::wzr);
+		for (int i = 19; i <= 28; i++)
+		{
+			armAsm->Mov(RWARG2, 0x100 + i);
+			armAsm->Eor(RWARG2, armWRegister(i), RWARG2);
+			armAsm->Orr(RWRET, RWRET, RWARG2);
+		}
+
+		armEndStackFrame(false);
+		armAsm->Ret();
+	});
+
+	// Zero means every callee-saved register came back exactly as it went in.
+	EXPECT_EQ(fn(), 0);
+}
+
+TEST_F(ArmExecutionTest, MoveAddressToRegProducesTheRightAddress)
+{
+	// This is the one that matters most: armMoveAddressToReg() picks between an
+	// ADRP+ADD pair and a full 64-bit materialisation based on range, and an
+	// off-by-one in the page arithmetic yields a plausible-looking wrong pointer.
+	s_load_target = 0xDEADBEEFu;
+
+	const auto fn = Generate<u32 (*)()>(m_buffer, []() {
+		armMoveAddressToReg(RXARG1, &s_load_target);
+		armAsm->Ldr(RWRET, a64::MemOperand(RXARG1));
+		armAsm->Ret();
+	});
+
+	EXPECT_EQ(fn(), 0xDEADBEEFu);
+}
+
+TEST_F(ArmExecutionTest, LoadAndStorePtrRoundTrip)
+{
+	s_load_target = 0;
+
+	const auto fn = Generate<u32 (*)()>(m_buffer, []() {
+		armAsm->Mov(RWARG1, 0x1234);
+		armStorePtr(RWARG1, &s_load_target);
+		armLoadPtr(RWRET, &s_load_target);
+		armAsm->Ret();
+	});
+
+	EXPECT_EQ(fn(), 0x1234u);
+	EXPECT_EQ(s_load_target, 0x1234u);
+}
+
+TEST_F(ArmExecutionTest, EmitCallReachesItsTarget)
+{
+	const auto fn = Generate<int (*)()>(m_buffer, []() {
+		// The frame is what preserves LR across the call.
+		armBeginStackFrame(false);
+		armAsm->Mov(RWARG1, 20);
+		armAsm->Mov(RWARG2, 22);
+		armEmitCall(reinterpret_cast<const void*>(&TestCallee));
+		armEndStackFrame(false);
+		armAsm->Ret();
+	});
+
+	EXPECT_EQ(fn(), 42);
+}
+
+TEST_F(ArmExecutionTest, CondBranchTakesBothPaths)
+{
+	// armEmitCondBranch() takes an absolute target, so emit the taken path first
+	// and branch backwards to its recorded address. Returns 2 for a non-zero
+	// argument and 1 for zero.
+	const auto fn = Generate<int (*)(int)>(m_buffer, []() {
+		a64::Label skip;
+		armAsm->B(&skip);
+
+		u8* const taken = armGetCurrentCodePointer();
+		armAsm->Mov(RWRET, 2);
+		armAsm->Ret();
+
+		armAsm->bind(&skip);
+		armAsm->Cmp(RWARG1, 0);
+		armEmitCondBranch(a64::ne, taken);
+		armAsm->Mov(RWRET, 1);
+		armAsm->Ret();
+	});
+
+	EXPECT_EQ(fn(0), 1);
+	EXPECT_EQ(fn(7), 2);
+}
+
+TEST_F(ArmExecutionTest, ConstantPoolJumpTrampolineReachesItsTarget)
+{
+	// The trampoline is what armEmitJmp/armEmitCall fall back to when a target is
+	// out of branch range, so it has to be executable in its own right.
+	JitBuffer pool_buffer;
+	if (!pool_buffer.Allocate())
+		GTEST_SKIP() << "Host did not provide JIT memory for the pool.";
+
+	ArmConstantPool pool;
+	pool.Init(pool_buffer.Ptr(), JitBuffer::SIZE);
+
+	// GetJumpTrampoline() writes code, and in production is only ever called from
+	// inside a block, where BeginCodeWrite() has already run.
+	HostSys::BeginCodeWrite();
+	u8* const trampoline = pool.GetJumpTrampoline(reinterpret_cast<const void*>(&TestCallee));
+	HostSys::EndCodeWrite();
+	ASSERT_NE(trampoline, nullptr);
+
+	// Call the trampoline directly -- it materialises the target and branches to
+	// it, so the callee's own RET returns to us.
+	const auto tramp_fn = reinterpret_cast<int (*)(int, int)>(trampoline);
+	EXPECT_EQ(tramp_fn(20, 22), 42);
+
+	pool.Destroy();
+}

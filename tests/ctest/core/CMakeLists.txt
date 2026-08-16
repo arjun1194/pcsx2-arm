@@ -10,6 +10,7 @@ if(ARCH_ARM64)
 		arm64/codegen_tests.cpp
 		arm64/codegen_tests.h
 		arm64/codegen_tests_main.cpp
+		arm64/execution_tests.cpp
 	)
 endif()
 
