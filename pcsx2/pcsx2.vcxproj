@@ -419,9 +419,7 @@
     <ClCompile Include="SourceLog.cpp" />
     <ClCompile Include="Elfheader.cpp" />
     <ClCompile Include="CDVD\InputIsoFile.cpp" />
-    <ClCompile Include="x86\BaseblockEx.cpp">
-      <ExcludedFromBuild Condition="'$(Platform)'!='x64'">true</ExcludedFromBuild>
-    </ClCompile>
+    <ClCompile Include="BaseblockEx.cpp" />
     <ClCompile Include="ps2\BiosTools.cpp" />
     <ClCompile Include="BuildVersion.cpp" />
     <ClCompile Include="Counters.cpp" />
@@ -965,7 +963,7 @@
     <CustomBuildStep Include="rdebug\deci2_ttyp.h">
       <ExcludedFromBuild>true</ExcludedFromBuild>
     </CustomBuildStep>
-    <ClInclude Include="x86\BaseblockEx.h" />
+    <ClInclude Include="BaseblockEx.h" />
     <ClInclude Include="ps2\BiosTools.h" />
     <ClInclude Include="MemoryTypes.h" />
     <ClInclude Include="x86\iCore.h" />

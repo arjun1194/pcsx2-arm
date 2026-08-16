@@ -13,6 +13,7 @@
 
 #include "arm64/AsmHelpers.h"
 
+#include "BaseblockEx.h"
 #include "common/HostSys.h"
 #include "common/Pcsx2Defs.h"
 
@@ -339,6 +340,51 @@ TEST_F(ArmExecutionTest, BlockDispatchUsesTheHighBitsOfThePC)
 
 	s_dispatch_pc = 0x10040;
 	EXPECT_EQ(fn(), 22);
+}
+
+TEST_F(ArmExecutionTest, BlockDispatchMatchesRecLUTConvention)
+{
+	// The dispatch tests above use a hand-built table, which only proves the
+	// generated code is self-consistent. This one builds the table with the
+	// recompilers' own recLUT_SetPage() and cross-checks the generated lookup
+	// against PC_GETBLOCK_, so the ARM64 codegen is pinned to the real convention
+	// rather than to my reading of it.
+	//
+	// One 64KB guest page holds 16384 instructions, hence one BASEBLOCK each.
+	static constexpr u32 ENTRIES_PER_PAGE = _64kb / 4;
+	static uptr lut[0x10000] = {};
+	static BASEBLOCK blocks[ENTRIES_PER_PAGE] = {};
+
+	// Map guest page 1 (pc 0x10000-0x1FFFF) onto physical page 0, the way the IOP
+	// mirrors RAM. mappage != page, so the entry carries a non-zero bias.
+	recLUT_SetPage(lut, nullptr, blocks, 0x0000, 1, 0);
+
+	// Guest pc 0x10040 is offset 0x40 into the page, so entry 0x40/4.
+	constexpr u32 guest_pc = 0x10040;
+	ASSERT_EQ(PC_GETBLOCK_(guest_pc, lut), &blocks[(guest_pc & 0xFFFF) >> 2]);
+
+	const auto fn = Generate<int (*)()>(m_buffer, []() {
+		armEmitBlockDispatch(&s_dispatch_pc, lut);
+
+		s_block_one = armGetCurrentCodePointer();
+		armAsm->Mov(RWRET, 42);
+		armAsm->Ret();
+
+		s_block_poison = armGetCurrentCodePointer();
+		armAsm->Mov(RWRET, POISON_RESULT);
+		armAsm->Ret();
+	});
+
+	for (u32 i = 0; i < ENTRIES_PER_PAGE; i++)
+		blocks[i].SetFnptr(reinterpret_cast<uptr>(s_block_poison));
+	PC_GETBLOCK_(guest_pc, lut)->SetFnptr(reinterpret_cast<uptr>(s_block_one));
+
+	s_dispatch_pc = guest_pc;
+	EXPECT_EQ(fn(), 42);
+
+	// A neighbouring pc must not alias onto the same block.
+	s_dispatch_pc = guest_pc + 4;
+	EXPECT_EQ(fn(), POISON_RESULT);
 }
 
 TEST_F(ArmExecutionTest, EnterDispatchAndExitRoundTrip)

@@ -431,7 +431,7 @@
     <ClCompile Include="Elfheader.cpp">
       <Filter>System\ISO</Filter>
     </ClCompile>
-    <ClCompile Include="x86\BaseblockEx.cpp">
+    <ClCompile Include="BaseblockEx.cpp">
       <Filter>System\Ps2</Filter>
     </ClCompile>
     <ClCompile Include="FiFo.cpp">
@@ -1655,7 +1655,7 @@
     <ClInclude Include="DebugTools\DisVUops.h">
       <Filter>System\Ps2\Debug</Filter>
     </ClInclude>
-    <ClInclude Include="x86\BaseblockEx.h">
+    <ClInclude Include="BaseblockEx.h">
       <Filter>System\Ps2\Include</Filter>
     </ClInclude>
     <ClInclude Include="ps2\BiosTools.h">
