@@ -108,7 +108,7 @@ because a 15,000-line PR does not get reviewed.
 | # | Step | Status | Depends on |
 |---|---|---|---|
 | 1 | ARM64 codegen test harness | **done** | — |
-| 2a | Platform capability gate (`AreRecompilersAvailable`) | **done** | — |
+| 2a | Platform capability gate (per-CPU `Is*RecompilerAvailable`) | **done** | — |
 | 2b | Non-fatal JIT memory allocation | **blocked** — see §4.1 | 2a, SW renderer + VIF fallbacks |
 | 2c | Shared codegen infrastructure: block cache, branch patching, dispatch, entry/exit | **done** | 1 |
 | 3 | IOP recompiler (`iR3000A`) — first end-to-end proof that recompiled code runs | **first cut done** — boots the BIOS; opcodes still delegate to the interpreter | 2c |
@@ -139,14 +139,16 @@ Most of what the original plan listed as "platform abstraction to be written" al
 | Fault handling | `PageFaultHandler::Install` |
 | JIT-capable mappings | `SharedMemoryMappingArea::Create(size, jit)` — uses `MAP_JIT` on Apple |
 
-What was genuinely missing is the **capability query**, added in step 2a as
-`AreRecompilersAvailable()` in `pcsx2/Config.h`.
+What was genuinely missing is the **capability query**, added in step 2a and now split per
+CPU in `pcsx2/Config.h`: `IsEERecompilerAvailable()`, `IsIOPRecompilerAvailable()` and
+`IsVURecompilerAvailable()`. A single flag stopped working as soon as one architecture had
+some backends and not others.
 
 ### 4.1 Why "run without JIT memory" is not a small change
 
 Step 2b was attempted and reverted. The intent was to let a host that refuses JIT memory fall
 back to the interpreters instead of failing to launch, by making the code-region mapping
-non-fatal and feeding the result into `AreRecompilersAvailable()`.
+non-fatal and feeding the result into the availability queries.
 
 That is not sufficient, because **the EE/VU/IOP recompilers are not the only users of the code
 region**:
