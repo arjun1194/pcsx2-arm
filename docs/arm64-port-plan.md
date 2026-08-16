@@ -166,6 +166,39 @@ Two rules govern what may be claimed natively, and both are asserted by
 
 Every native opcode is covered by a differential test against the interpreter — see §5.
 
+### 3.2 Measured performance — the recompiler is not yet faster
+
+Measured on the reference host (Apple M5), booting a BIOS with `EnableIOP` toggled:
+
+| Metric | Recompiler | Interpreter | Ratio |
+|---|---|---|---|
+| Time to `DS2 Config Finished` | 1.780 s | 1.737 s | 1.02x *slower* |
+| IOP cycles per second of IOP execution time | 166.3M | 166.4M | **0.999x** |
+| Same, with block invalidation disabled | 175.3M | 169.8M | 1.032x |
+
+So 41 native opcodes have bought approximately nothing so far. Three things this establishes:
+
+1. **A whole-system benchmark cannot see the IOP recompiler at all.** The IOP is clock-locked to
+   the EE through `psxRegs.iopCycleEE`, so it only runs as many cycles as the interpreted EE
+   asks for. Both configurations reach the same ~700M IOP cycles in the same wall time. Any IOP
+   measurement has to time `psxCpu->ExecuteBlock()` itself.
+
+2. **Block invalidation costs about 3%.** `iopMemWrite32()` calls `psxCpu->Clear()` on *every*
+   IOP RAM write, and `recClearIOP()` currently invalidates a fixed `MAX_BLOCK_BYTES` window
+   ahead of the address, unconditionally. The x86 version is O(1) in the common case: it guards
+   on `mem < g_psxMaxRecMem` and on whether a block is actually present. Worth fixing, but it is
+   not the main cost.
+
+3. **The per-block round trip into C++ is the real suspect.** Blocks end at branches, IOP code
+   branches every few instructions, and every block return goes through the C++ loop in
+   `recExecuteBlock()` for cycle accounting. Even with invalidation removed entirely the
+   recompiler only reaches 1.03x, which is far short of what removing the fetch, decode and
+   dispatch from ~41 opcodes should give.
+
+**Do not claim a speedup for this recompiler until these numbers move.** The scaffolding is
+correct and the opcodes are verified against the interpreter, but correctness is all that has
+been demonstrated so far.
+
 **The 64-bit cycle counter must be updated 64 bits wide.** `psxRegs.cycle` is a `u64`. An
 earlier version of the recompiler incremented it with a 32-bit load/add/store, so only the low
 word advanced. At the IOP's clock that wraps in roughly two minutes, after which the counter
