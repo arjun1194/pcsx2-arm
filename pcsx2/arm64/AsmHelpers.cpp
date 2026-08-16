@@ -437,12 +437,15 @@ u8* ArmConstantPool::GetLiteral(const u128& value)
 	if (it != m_literals.end())
 		return m_base_ptr + it->second;
 
-	if (GetRemainingCapacity() < 8)
+	// Literals are 16-byte aligned, so the check has to cover both the padding in
+	// front of the allocation and the full width of the value being written.
+	const u32 offset = Common::AlignUpPow2(m_used, 16);
+	if (offset > m_capacity || (m_capacity - offset) < sizeof(value))
 		return nullptr;
 
-	const u32 offset = Common::AlignUpPow2(m_used, 16);
 	std::memcpy(&m_base_ptr[offset], &value, sizeof(value));
 	m_used = offset + sizeof(value);
+	m_literals.emplace(value, offset);
 	return m_base_ptr + offset;
 }
 

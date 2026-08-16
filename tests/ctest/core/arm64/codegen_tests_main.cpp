@@ -195,6 +195,60 @@ TEST(ArmCodegenTests, CalleeSavedRegisters)
 		EXPECT_TRUE(armIsCalleeSavedRegister(i)) << "x" << i;
 }
 
+TEST(ArmConstantPoolTests, LiteralsAreDeduplicated)
+{
+	alignas(16) u8 pool_buffer[1024];
+
+	ArmConstantPool pool;
+	pool.Init(pool_buffer, sizeof(pool_buffer));
+
+	u8* const first = pool.GetLiteral(UINT64_C(0x1122334455667788));
+	ASSERT_NE(first, nullptr);
+
+	// The same value must hand back the same slot rather than allocating again.
+	EXPECT_EQ(pool.GetLiteral(UINT64_C(0x1122334455667788)), first);
+
+	u8* const second = pool.GetLiteral(UINT64_C(0x99aabbccddeeff00));
+	ASSERT_NE(second, nullptr);
+	EXPECT_NE(second, first);
+
+	u64 stored;
+	std::memcpy(&stored, first, sizeof(stored));
+	EXPECT_EQ(stored, UINT64_C(0x1122334455667788));
+	std::memcpy(&stored, second, sizeof(stored));
+	EXPECT_EQ(stored, UINT64_C(0x99aabbccddeeff00));
+
+	// Reset drops the dedup table, so the next request starts from the top again.
+	pool.Reset();
+	EXPECT_EQ(pool.GetLiteral(UINT64_C(0x99aabbccddeeff00)), pool_buffer);
+
+	pool.Destroy();
+}
+
+TEST(ArmConstantPoolTests, LiteralAllocationRespectsCapacity)
+{
+	// The backing array is deliberately larger than the capacity handed to the
+	// pool, so that an over-run is caught as a failed expectation here rather
+	// than as corruption somewhere else.
+	alignas(16) u8 pool_buffer[64];
+
+	ArmConstantPool pool;
+	// Room for two 16-byte literals plus 8 bytes of slack. The slack matters: a
+	// capacity check that only looks for 8 free bytes, or that ignores the
+	// alignment padding in front of the allocation, would admit a third literal
+	// and write past the end.
+	pool.Init(pool_buffer, 40);
+
+	EXPECT_EQ(pool.GetLiteral(UINT64_C(1)), pool_buffer);
+	EXPECT_EQ(pool.GetLiteral(UINT64_C(2)), pool_buffer + 16);
+	EXPECT_EQ(pool.GetLiteral(UINT64_C(3)), nullptr);
+
+	// Values already interned are still served once the pool is full.
+	EXPECT_EQ(pool.GetLiteral(UINT64_C(2)), pool_buffer + 16);
+
+	pool.Destroy();
+}
+
 TEST(ArmConstantPoolTests, JumpTrampolinesAreDeduplicated)
 {
 	alignas(16) u8 pool_buffer[1024];
