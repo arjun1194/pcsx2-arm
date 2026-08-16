@@ -199,6 +199,39 @@ So 41 native opcodes have bought approximately nothing so far. Three things this
 correct and the opcodes are verified against the interpreter, but correctness is all that has
 been demonstrated so far.
 
+### 3.3 The IOP is ~10% of wall time, which caps everything above
+
+Timing `psxCpu->ExecuteBlock()` against total emulation time, same BIOS boot, with the clock
+instrumentation's own cost calibrated out (it was *half* the raw figure — 91M calls at ~12 ns per
+`steady_clock::now()`):
+
+| | IOP time | Total | IOP share |
+|---|---|---|---|
+| Recompiler | 2.18 s | 21.1 s | **10.3%** |
+| Interpreter | 2.32 s | 22.0 s | **10.5%** |
+
+Two consequences, and they set the direction of the whole port:
+
+1. **An infinitely fast IOP would buy about 10%.** Every remaining IOP optimisation — native
+   branches, a generated dispatcher, cheaper invalidation — competes for a slice of that 10%.
+   The other ~90% is the interpreted EE. Step 4 and step 5 are where the performance is.
+
+2. **The IOP runs in tiny slices.** `ExecuteBlock()` is called 91 million times in 21 seconds,
+   about 24 ns of IOP work per call. Per-call and per-block overheads therefore dominate, which
+   is why block-level work shows up so weakly, and why moving the loop into generated code helps
+   far less here than it does on x86 where the EE recompiler drives much longer slices.
+
+**Gate for further IOP work:** it is worth doing only when it is cheap and verifiable, or once
+an EE recompiler exists and changes the ratio. Anything expensive on the IOP should wait behind
+steps 4 and 5.
+
+One correctness note recorded from the design review before it is forgotten: moving the
+execution loop into generated code is **not** semantics-preserving here. Cycle accounting and
+the `HW_ICFG` BIOS-vector check currently run once per *chain* of blocks, not per block, because
+blocks that end at the instruction cap or a page boundary do not end the chain. Per-block
+accounting would change the guest pc at timeslice exit. x86 does not have this problem because
+every x86 block ends in a branch test, so per-block accounting is already its semantic.
+
 **The 64-bit cycle counter must be updated 64 bits wide.** `psxRegs.cycle` is a `u64`. An
 earlier version of the recompiler incremented it with a 32-bit load/add/store, so only the low
 word advanced. At the IOP's clock that wraps in roughly two minutes, after which the counter
