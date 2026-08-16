@@ -170,6 +170,25 @@ Note also that data and code are reserved as a *single* `MAP_JIT` region
 (`MainSize + CodeSize`), so on a JIT-forbidden host the entire reservation fails — there is no
 partial-success state to recover from without restructuring the reservation itself.
 
+### 4.2 Block cache vs. block linking
+
+Worth knowing before step 3. `pcsx2/x86/BaseblockEx.{h,cpp}` is **not** actually x86 code — it
+is a pure data structure (block metadata, sorted lookup, link bookkeeping) whose only x86
+references are naming: `x86size`, `GetByX86`. It includes nothing beyond `<cstring>`, `<map>`
+and `common/Assertions.h`. It does not need an ARM64 twin, only to become reachable from ARM64
+builds.
+
+The **linking**, however, is architecture-specific. `BaseBlocks::Link()` patches a branch with
+
+```cpp
+*jumpptr = (s32)(targetblock->fnptr - (sptr)(jumpptr + 1));
+```
+
+which is an x86 `jmp rel32`. On ARM64 the displacement is counted in instructions, is 26 bits
+wide, shares its word with the opcode, and needs an explicit instruction-cache flush afterwards.
+`armPatchBranch()` in `pcsx2/arm64/AsmHelpers.cpp` provides that; wiring `BaseBlocks` to an
+architecture-neutral patch call is part of step 3.
+
 ### Note on probing for JIT support
 
 Do **not** probe JIT availability by generating a function and calling it. On the platforms that
