@@ -470,6 +470,29 @@ Pcsx2Config::RecompilerOptions::RecompilerOptions()
 	//fpuFullMode = false;
 }
 
+bool AreRecompilersAvailable()
+{
+#ifdef _M_X86
+	return true;
+#else
+	// TODO(Stenzek): Remove me once EE/VU/IOP recs are added.
+	return false;
+#endif
+}
+
+void Pcsx2Config::RecompilerOptions::DisableRecompilers()
+{
+	EnableEE = false;
+	EnableIOP = false;
+	EnableVU0 = false;
+	EnableVU1 = false;
+
+	// Fastmem is a recompiler-only fast path. Leaving it set would have
+	// vtlb_ResetFastmem() install the host mappings anyway, and any fault against
+	// them lands in vtlb_DynBackpatchLoadStore(), which is unimplemented outside x86.
+	EnableFastmem = false;
+}
+
 void Pcsx2Config::RecompilerOptions::ApplySanityCheck()
 {
 	bool fpuIsRight = true;

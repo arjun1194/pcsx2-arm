@@ -656,6 +656,16 @@ void VMManager::LoadCoreSettings(SettingsInterface& si)
 	EmuConfig.LoadSave(slw);
 	Patch::ApplyPatchSettingOverrides();
 
+	// Settings are shared across architectures, so the recompilers can be switched on
+	// in the config for a host that has none. Clamp them here, otherwise the CHECK_*
+	// macros report what was requested rather than what is running: an ARM64 build
+	// currently claims the EE recompiler is enabled while executing the interpreter,
+	// which skips EE cache emulation in vtlb and leaves fastmem mappings installed
+	// against an unimplemented backpatch handler. Only EmuConfig is touched, so the
+	// user's saved settings survive and take effect once the recompilers exist.
+	if (!AreRecompilersAvailable())
+		EmuConfig.Cpu.Recompiler.DisableRecompilers();
+
 	// Achievements hardcore mode disallows setting some configuration options.
 	EnforceAchievementsChallengeModeSettings();
 
