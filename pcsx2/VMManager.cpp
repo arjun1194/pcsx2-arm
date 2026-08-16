@@ -656,6 +656,15 @@ void VMManager::LoadCoreSettings(SettingsInterface& si)
 	EmuConfig.LoadSave(slw);
 	Patch::ApplyPatchSettingOverrides();
 
+	// Settings are shared across architectures, so the recompilers can be switched on
+	// in the config for a host that has none. Clamp them here, otherwise the CHECK_*
+	// macros report what was requested rather than what is running: an ARM64 build
+	// currently claims the EE recompiler is enabled while executing the interpreter,
+	// which skips EE cache emulation in vtlb and leaves fastmem mappings installed
+	// against an unimplemented backpatch handler. Only EmuConfig is touched, so the
+	// user's saved settings survive and take effect once the recompilers exist.
+	EmuConfig.Cpu.Recompiler.DisableUnavailableRecompilers();
+
 	// Achievements hardcore mode disallows setting some configuration options.
 	EnforceAchievementsChallengeModeSettings();
 
@@ -2622,14 +2631,16 @@ void VMManager::LogCPUCapabilities()
 	LogUserPowerPlan();
 #endif
 
-#ifdef ARCH_X86
+#if defined(ARCH_X86) || defined(ARCH_ARM64)
 	std::string extensions;
+#ifdef ARCH_X86
 	if (g_cpu.vectorISA >= ProcessorFeatures::VectorISA::AVX)
 		extensions += "AVX ";
 	if (g_cpu.vectorISA >= ProcessorFeatures::VectorISA::AVX2)
 		extensions += "AVX2 ";
 	if (g_cpu.vectorISA >= ProcessorFeatures::VectorISA::AVX512F)
 		extensions += "AVX512F ";
+#endif
 #ifdef ARCH_ARM64
 	if (cpuinfo_has_arm_neon())
 		extensions += "NEON ";
@@ -2661,9 +2672,14 @@ void VMManager::LogCPUCapabilities()
 
 void VMManager::InitializeCPUProviders()
 {
-#ifdef _M_X86 // TODO(Stenzek): Remove me once EE/VU/IOP recs are added.
-	recCpu.Reserve();
+	// The IOP recompiler exists on every architecture, so it is reserved
+	// unconditionally. Reserve() is what allocates its code pointer and block
+	// lookup tables; skipping it leaves those null and the first block lookup
+	// walks a wild pointer.
 	psxRec.Reserve();
+
+#ifdef _M_X86 // TODO(Stenzek): Remove me once EE/VU recs are added.
+	recCpu.Reserve();
 
 	CpuMicroVU0.Reserve();
 	CpuMicroVU1.Reserve();
@@ -2685,11 +2701,12 @@ void VMManager::ShutdownCPUProviders()
 		dVifRelease(0);
 	}
 
-#ifdef _M_X86 // TODO(Stenzek): Remove me once EE/VU/IOP recs are added.
+	psxRec.Shutdown();
+
+#ifdef _M_X86 // TODO(Stenzek): Remove me once EE/VU recs are added.
 	CpuMicroVU1.Shutdown();
 	CpuMicroVU0.Shutdown();
 
-	psxRec.Shutdown();
 	recCpu.Shutdown();
 #else
 	// See the comment in the InitializeCPUProviders for an explaination why we
@@ -2717,8 +2734,9 @@ void VMManager::UpdateCPUImplementations()
 	CpuVU0 = EmuConfig.Cpu.Recompiler.EnableVU0 ? static_cast<BaseVUmicroCPU*>(&CpuMicroVU0) : static_cast<BaseVUmicroCPU*>(&CpuIntVU0);
 	CpuVU1 = EmuConfig.Cpu.Recompiler.EnableVU1 ? static_cast<BaseVUmicroCPU*>(&CpuMicroVU1) : static_cast<BaseVUmicroCPU*>(&CpuIntVU1);
 #else
+	// No ARM64 EE or microVU recompiler yet, but the IOP has one.
 	Cpu = &intCpu;
-	psxCpu = &psxInt;
+	psxCpu = CHECK_IOPREC ? &psxRec : &psxInt;
 
 	CpuVU0 = &CpuIntVU0;
 	CpuVU1 = &CpuIntVU1;

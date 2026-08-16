@@ -332,6 +332,67 @@ bool armIsCalleeSavedRegister(int reg)
 	return (reg >= 19);
 }
 
+void armEmitBlockDispatch(const void* pc_ptr, const void* lut)
+{
+	// A 32-bit load zero-extends, so the X form of the same register holds the pc
+	// with a clean upper half and the rest of the arithmetic can stay 64-bit.
+	armMoveAddressToReg(RXVIXLSCRATCH, pc_ptr);
+	armAsm->Ldr(RWARG1, a64::MemOperand(RXVIXLSCRATCH));
+
+	// base = lut[pc >> 16]
+	armAsm->Lsr(RXARG2, RXARG1, 16);
+	armMoveAddressToReg(RXVIXLSCRATCH, lut);
+	armAsm->Ldr(RXARG3, a64::MemOperand(RXVIXLSCRATCH, RXARG2, a64::LSL, 3));
+
+	// target = base[pc >> 2]
+	//
+	// x86 reaches this with a single `jmp [base + pc*2]`, but AArch64 only allows
+	// a register offset to be scaled by 0 or by the access size, so a *2 scale on
+	// an 8-byte load is not encodable. Shifting the pc down by 2 first and scaling
+	// by 8 addresses the same entry for any 4-byte-aligned pc.
+	armAsm->Lsr(RXARG1, RXARG1, 2);
+	armAsm->Ldr(RXVIXLSCRATCH, a64::MemOperand(RXARG3, RXARG1, a64::LSL, 3));
+	armAsm->Br(RXVIXLSCRATCH);
+}
+
+bool armPatchBranch(void* branch_address, const void* target)
+{
+	u32 insn;
+	std::memcpy(&insn, branch_address, sizeof(insn));
+
+	const s64 displacement = GetPCDisplacement(branch_address, target);
+
+	u32 patched;
+	if ((insn & 0xFC000000u) == 0x14000000u || (insn & 0xFC000000u) == 0x94000000u)
+	{
+		// B / BL: 26-bit signed offset in the low bits.
+		if (!vixl::IsInt26(displacement))
+			return false;
+
+		patched = (insn & 0xFC000000u) | (static_cast<u32>(displacement) & 0x03FFFFFFu);
+	}
+	else if ((insn & 0xFF000010u) == 0x54000000u)
+	{
+		// B.cond: 19-bit signed offset at [23:5], condition preserved in [3:0].
+		if (!vixl::IsInt19(displacement))
+			return false;
+
+		patched = (insn & 0xFF00001Fu) | ((static_cast<u32>(displacement) & 0x0007FFFFu) << 5);
+	}
+	else
+	{
+		return false;
+	}
+
+	// Depth-counted, so nesting inside an open block is safe.
+	HostSys::BeginCodeWrite();
+	std::memcpy(branch_address, &patched, sizeof(patched));
+	HostSys::EndCodeWrite();
+
+	HostSys::FlushInstructionCache(branch_address, sizeof(patched));
+	return true;
+}
+
 vixl::aarch64::MemOperand armOffsetMemOperand(const vixl::aarch64::MemOperand& op, s64 offset)
 {
 	pxAssert(op.GetBaseRegister().IsValid() && op.GetAddrMode() == vixl::aarch64::Offset && op.GetShift() == vixl::aarch64::NO_SHIFT);
@@ -437,12 +498,15 @@ u8* ArmConstantPool::GetLiteral(const u128& value)
 	if (it != m_literals.end())
 		return m_base_ptr + it->second;
 
-	if (GetRemainingCapacity() < 8)
+	// Literals are 16-byte aligned, so the check has to cover both the padding in
+	// front of the allocation and the full width of the value being written.
+	const u32 offset = Common::AlignUpPow2(m_used, 16);
+	if (offset > m_capacity || (m_capacity - offset) < sizeof(value))
 		return nullptr;
 
-	const u32 offset = Common::AlignUpPow2(m_used, 16);
 	std::memcpy(&m_base_ptr[offset], &value, sizeof(value));
 	m_used = offset + sizeof(value);
+	m_literals.emplace(value, offset);
 	return m_base_ptr + offset;
 }
 

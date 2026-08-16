@@ -470,6 +470,55 @@ Pcsx2Config::RecompilerOptions::RecompilerOptions()
 	//fpuFullMode = false;
 }
 
+bool IsEERecompilerAvailable()
+{
+#ifdef _M_X86
+	return true;
+#else
+	// TODO: no ARM64 EE recompiler yet.
+	return false;
+#endif
+}
+
+bool IsIOPRecompilerAvailable()
+{
+	// x86 in pcsx2/x86/iR3000A.cpp, ARM64 in pcsx2/arm64/iR3000A.cpp.
+	return true;
+}
+
+bool IsVURecompilerAvailable()
+{
+#ifdef _M_X86
+	return true;
+#else
+	// TODO: no ARM64 microVU yet.
+	return false;
+#endif
+}
+
+void Pcsx2Config::RecompilerOptions::DisableUnavailableRecompilers()
+{
+	if (!IsEERecompilerAvailable())
+	{
+		EnableEE = false;
+
+		// Fastmem is an EE-recompiler fast path. Leaving it set would have
+		// vtlb_ResetFastmem() install the host mappings anyway, and any fault
+		// against them lands in vtlb_DynBackpatchLoadStore(), which is
+		// unimplemented outside x86.
+		EnableFastmem = false;
+	}
+
+	if (!IsIOPRecompilerAvailable())
+		EnableIOP = false;
+
+	if (!IsVURecompilerAvailable())
+	{
+		EnableVU0 = false;
+		EnableVU1 = false;
+	}
+}
+
 void Pcsx2Config::RecompilerOptions::ApplySanityCheck()
 {
 	bool fpuIsRight = true;

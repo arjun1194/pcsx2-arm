@@ -98,6 +98,35 @@ void armBeginStackFrame(bool save_fpr);
 void armEndStackFrame(bool save_fpr);
 bool armIsCalleeSavedRegister(int reg);
 
+/// Emits the two-level block lookup both CPU recompilers dispatch through:
+///
+///     u32 pc = *pc_ptr;
+///     void** base = (void**)lut[pc >> 16];
+///     goto base[pc >> 2];
+///
+/// Ends in an indirect branch, so this tail-jumps rather than returning; LR is
+/// left alone and the dispatched block's own RET unwinds to whoever entered the
+/// dispatcher. Clobbers RXARG1-RXARG3 and RXVIXLSCRATCH.
+///
+/// `lut` is expected to be biased the way the x86 recompilers bias theirs, so
+/// that indexing it by `pc >> 2` lands on the right entry.
+void armEmitBlockDispatch(const void* pc_ptr, const void* lut);
+
+/// Repoints an already-emitted direct branch at `branch_address` to `target`.
+///
+/// Block linking emits a branch before the block it jumps to has been compiled,
+/// then rewrites it once the target address is known. On x86 that is a raw 32-bit
+/// byte displacement, so the patch is a plain store; on ARM64 the displacement is
+/// measured in instructions and shares its word with the opcode, so the original
+/// instruction has to be decoded and rebuilt. The instruction cache is not
+/// coherent either, so the patched word has to be flushed before it can execute.
+///
+/// Handles B, BL and B.cond. Returns false without writing anything if the target
+/// is out of range for the branch in question, or if the instruction at
+/// `branch_address` is not one of those forms -- callers are expected to fall back
+/// to an indirect jump.
+bool armPatchBranch(void* branch_address, const void* target);
+
 vixl::aarch64::MemOperand armOffsetMemOperand(const vixl::aarch64::MemOperand& op, s64 offset);
 void armGetMemOperandInRegister(const vixl::aarch64::Register& addr_reg,
 	const vixl::aarch64::MemOperand& op, s64 extra_offset = 0);

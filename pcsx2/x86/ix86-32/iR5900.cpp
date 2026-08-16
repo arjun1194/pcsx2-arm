@@ -13,7 +13,7 @@
 #include "R5900OpcodeTables.h"
 #include "VMManager.h"
 #include "vtlb.h"
-#include "x86/BaseblockEx.h"
+#include "BaseblockEx.h"
 #include "x86/iR5900.h"
 #include "x86/iR5900Analysis.h"
 

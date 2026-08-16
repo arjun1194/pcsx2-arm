@@ -53,6 +53,7 @@ endif(WIN32)
 
 # Main pcsx2 source
 set(pcsx2Sources
+	BaseblockEx.cpp
 	Achievements.cpp
 	BuildVersion.cpp
 	Cache.cpp
@@ -140,6 +141,7 @@ set(pcsx2Sources
 
 # Main pcsx2 header
 set(pcsx2Headers
+	BaseblockEx.h
 	Achievements.h
 	BuildVersion.h
 	Cache.h
@@ -981,7 +983,6 @@ set(pcsx2WindowsSources
 
 # x86 sources
 set(pcsx2x86Sources
-	x86/BaseblockEx.cpp
 	x86/iCOP0.cpp
 	x86/iCore.cpp
 	x86/iFPU.cpp
@@ -1009,7 +1010,6 @@ set(pcsx2x86Sources
 
 # x86 headers
 set(pcsx2x86Headers
-	x86/BaseblockEx.h
 	x86/iCOP0.h
 	x86/iCore.h
 	x86/iFPU.h
@@ -1051,6 +1051,7 @@ set(pcsx2x86Headers
 # ARM64
 set(pcsx2arm64Sources
 	arm64/AsmHelpers.cpp
+	arm64/iR3000A.cpp
 	arm64/Vif_Dynarec.cpp
 	arm64/Vif_UnpackNEON.cpp
 	arm64/RecStubs.cpp

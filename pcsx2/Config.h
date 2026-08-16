@@ -661,6 +661,13 @@ struct Pcsx2Config
 		RecompilerOptions();
 		void ApplySanityCheck();
 
+		/// Clears the options whose backend does not exist on this host, so the
+		/// CHECK_* macros report what is running rather than what was requested.
+		/// Interpreter-side settings are deliberately left alone -- EnableEECache in
+		/// particular, since cache emulation is gated on !CHECK_EEREC and so only
+		/// runs when the EE recompiler is off.
+		void DisableUnavailableRecompilers();
+
 		void LoadSave(SettingsWrapper& wrap);
 
 		bool operator==(const RecompilerOptions& right) const;
@@ -1497,6 +1504,18 @@ namespace EmuFolders
 #define REC_VU1 false
 #endif
 #define INSTANT_VU1 (EmuConfig.Speedhacks.vu1Instant)
+/// Whether each recompiler backend exists for this host. These are build-time
+/// questions today, but they are also where a runtime check belongs for platforms
+/// that will map JIT memory and then refuse to execute it -- iOS without the
+/// dynamic-codesigning entitlement, hardened Linux, locked-down Windows.
+///
+/// VMManager::LoadCoreSettings() clamps the recompiler settings against these, so
+/// the CHECK_* macros below describe what is really running rather than what was
+/// asked for.
+bool IsEERecompilerAvailable();
+bool IsIOPRecompilerAvailable();
+bool IsVURecompilerAvailable();
+
 #define CHECK_EEREC (EmuConfig.Cpu.Recompiler.EnableEE)
 #define CHECK_CACHE (EmuConfig.Cpu.Recompiler.EnableEECache)
 #define CHECK_IOPREC (EmuConfig.Cpu.Recompiler.EnableIOP)
