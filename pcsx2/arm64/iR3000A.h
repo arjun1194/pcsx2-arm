@@ -32,3 +32,9 @@ bool iopRecEmitNativeOp(u32 code, const vixl::aarch64::Register& regs);
 /// either. Anything not covered natively must report false, or a handler would
 /// read a stale pc.
 bool iopRecOpIsPureRegister(u32 code);
+
+/// Test hooks for the block-invalidation tests. `pc` is a guest address; these
+/// go through the same LUT lookup compiled code uses, so a test can plant a
+/// marker and check whether recClearIOP() removed it.
+void iopRecTestSetBlock(u32 pc, uptr fnptr);
+uptr iopRecTestGetBlock(u32 pc);

@@ -30,6 +30,7 @@
 #include "common/HeapArray.h"
 #include "common/HostSys.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstring>
 
@@ -841,18 +842,64 @@ static void recResetIOP()
 	s_block_ended_on_branch = 0;
 }
 
+// True when a physical IOP address can hold recompiled code. Only RAM and the
+// three ROM regions are ever compiled from, and they are the only regions the
+// LUT maps to real BASEBLOCK storage.
+static bool recAddressCanHoldCode(u32 paddr)
+{
+	if (paddr < Ps2MemSize::ExposedIopRam)
+		return true;
+	if (paddr >= 0x1FC00000 && paddr < (0x1FC00000 + Ps2MemSize::Rom))
+		return true;
+	if (paddr >= 0x1E000000 && paddr < (0x1E000000 + Ps2MemSize::Rom1))
+		return true;
+	if (paddr >= 0x1E400000 && paddr < (0x1E400000 + Ps2MemSize::Rom2))
+		return true;
+	return false;
+}
+
 static void recClearIOP(u32 addr, u32 size)
 {
+	// Callers pass raw guest addresses, and not all of them are memory: the DMA
+	// paths invalidate using hardware register addresses (CDVD passes
+	// HW_DMA3_MADR with a whole sector's worth of instructions). Masking to
+	// physical first is what keeps those out of RAM's block table -- unmapped
+	// pages resolve through the same recRAM base, so 0x1F801080 would otherwise
+	// alias onto RAM offset 0x1080 and null live code on every sector read.
+	//
+	// It has to be a mask rather than a bounds check, because RAM is mirrored at
+	// 0x8xxxxxxx and 0xAxxxxxxx and iopMemWrite32() passes the address unmodified.
+	addr &= 0x1FFFFFFF;
+	if (!recAddressCanHoldCode(addr))
+		return;
+
 	// `size` is a count of instructions. A block starting before `addr` may still
-	// cover it, and blocks are capped at MAX_BLOCK_INSTRUCTIONS, so clearing that
-	// much extra in front is enough to catch every one of them without having to
-	// track block extents. It over-invalidates, but only by a bounded amount, and
-	// the stale code is simply never entered again.
+	// cover it, and blocks are capped at MAX_BLOCK_INSTRUCTIONS, so scanning back
+	// that far catches every one of them without tracking block extents. Blocks
+	// never cross a 64KB page (see the page-boundary break in recRecompileBlock),
+	// so the scan can stop at the page edge.
 	const u32 end = addr + (size * 4);
-	const u32 start = (addr > MAX_BLOCK_BYTES) ? (addr - MAX_BLOCK_BYTES) : 0;
+	const u32 page_start = addr & ~0xFFFFu;
+	const u32 start = std::max(page_start, (addr > MAX_BLOCK_BYTES) ? (addr - MAX_BLOCK_BYTES) : 0u);
 
 	for (u32 pc = start; pc < end; pc += 4)
-		PSX_GETBLOCK(pc)->SetFnptr(0);
+	{
+		// Reading first avoids dirtying a kilobyte of LUT for every guest word
+		// written, which is the common case by a wide margin.
+		BASEBLOCK* const block = PSX_GETBLOCK(pc);
+		if (block->GetFnptr() != 0)
+			block->SetFnptr(0);
+	}
+}
+
+void iopRecTestSetBlock(u32 pc, uptr fnptr)
+{
+	PSX_GETBLOCK(pc)->SetFnptr(fnptr);
+}
+
+uptr iopRecTestGetBlock(u32 pc)
+{
+	return PSX_GETBLOCK(pc)->GetFnptr();
 }
 
 static void recShutdown()

@@ -213,6 +213,9 @@ namespace
 
 	// Somewhere inside IOP RAM, clear of the low vectors.
 	constexpr u32 TEST_RAM_BASE = 0x00010000;
+
+	// Mirrors MAX_BLOCK_INSTRUCTIONS * 4 in the recompiler.
+	constexpr u32 MAX_BLOCK_BYTES_TEST = 128 * 4;
 } // namespace
 
 TEST_F(IopRecompilerTest, SpecialArithmeticAndLogicMatchInterpreter)
@@ -510,6 +513,84 @@ TEST_F(IopRecompilerTest, UnalignedStoresMatchInterpreter)
 				<< "adjacent word diverged for instruction 0x" << std::hex << code;
 		}
 	}
+}
+
+// Invalidation tests. These plant a marker through the same LUT lookup compiled
+// code uses, then ask whether psxRec.Clear() removed it.
+class IopClearTest : public ::testing::Test
+{
+protected:
+	void SetUp() override
+	{
+		if (!EnsureIopMemory())
+			GTEST_SKIP() << "Could not allocate IOP memory.";
+
+		static bool reserved = []() {
+			psxRec.Reserve();
+			return true;
+		}();
+		(void)reserved;
+		psxRec.Reset();
+	}
+
+	static constexpr uptr MARKER = 0xC0DEC0DEu;
+};
+
+TEST_F(IopClearTest, ClearAtRamMirrorInvalidates)
+{
+	// IOP RAM is mirrored at 0x8xxxxxxx and 0xAxxxxxxx, and iopMemWrite32() passes
+	// the address unmasked. Bounding the range instead of masking it would let
+	// mirrored writes leave stale code behind -- silent wrong execution.
+	for (u32 mirror : {0x00000000u, 0x80000000u, 0xA0000000u})
+	{
+		iopRecTestSetBlock(0x00001000, MARKER);
+		ASSERT_EQ(iopRecTestGetBlock(0x00001000), MARKER);
+
+		psxRec.Clear(mirror + 0x00001000, 1);
+
+		EXPECT_EQ(iopRecTestGetBlock(0x00001000), 0u)
+			<< "write through mirror 0x" << std::hex << mirror << " did not invalidate";
+	}
+}
+
+TEST_F(IopClearTest, ClearAtHardwareAddressLeavesRamIntact)
+{
+	// The DMA paths invalidate using hardware register addresses -- CDVD passes
+	// HW_DMA3_MADR with a whole sector's worth of instructions. Unmapped pages
+	// resolve through the same recRAM base, so without a physical-range guard
+	// 0x1F801080 aliases onto RAM offset 0x1080 and nulls live code.
+	iopRecTestSetBlock(0x00001080, MARKER);
+	ASSERT_EQ(iopRecTestGetBlock(0x00001080), MARKER);
+
+	psxRec.Clear(0x1F801080, 512);
+
+	EXPECT_EQ(iopRecTestGetBlock(0x00001080), MARKER)
+		<< "a hardware-register invalidation destroyed an unrelated RAM block";
+}
+
+TEST_F(IopClearTest, ClearInvalidatesBlockStartingBefore)
+{
+	// A block starting up to MAX_BLOCK_INSTRUCTIONS before the written word still
+	// covers it, so the backscan has to reach that far. Clamping the scan to the
+	// containing page must not cut it short in the middle of a page.
+	constexpr u32 block_start = 0x00002000;
+	iopRecTestSetBlock(block_start, MARKER);
+
+	psxRec.Clear(block_start + (127 * 4), 1);
+
+	EXPECT_EQ(iopRecTestGetBlock(block_start), 0u);
+}
+
+TEST_F(IopClearTest, ClearDoesNotReachBeyondTheBackscan)
+{
+	// The other side of the same bound: a block further back than the cap cannot
+	// cover the write, and must survive.
+	constexpr u32 block_start = 0x00003000;
+	iopRecTestSetBlock(block_start, MARKER);
+
+	psxRec.Clear(block_start + MAX_BLOCK_BYTES_TEST + 4, 1);
+
+	EXPECT_EQ(iopRecTestGetBlock(block_start), MARKER);
 }
 
 TEST_F(IopRecompilerTest, PureRegisterOpsAreNativelyImplemented)

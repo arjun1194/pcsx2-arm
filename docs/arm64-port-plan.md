@@ -183,11 +183,14 @@ So 41 native opcodes have bought approximately nothing so far. Three things this
    asks for. Both configurations reach the same ~700M IOP cycles in the same wall time. Any IOP
    measurement has to time `psxCpu->ExecuteBlock()` itself.
 
-2. **Block invalidation costs about 3%.** `iopMemWrite32()` calls `psxCpu->Clear()` on *every*
-   IOP RAM write, and `recClearIOP()` currently invalidates a fixed `MAX_BLOCK_BYTES` window
-   ahead of the address, unconditionally. The x86 version is O(1) in the common case: it guards
-   on `mem < g_psxMaxRecMem` and on whether a block is actually present. Worth fixing, but it is
-   not the main cost.
+2. **Block invalidation cost about 3%, and was also wrong.** `iopMemWrite32()` calls
+   `psxCpu->Clear()` on *every* IOP RAM write, and `recClearIOP()` invalidated a fixed
+   `MAX_BLOCK_BYTES` window unconditionally. Worse, it never masked the address to physical:
+   the DMA paths invalidate using *hardware register* addresses (CDVD passes `HW_DMA3_MADR`
+   with a sector's worth of instructions), and because unmapped pages resolve through the same
+   `recRAM` base, `0x1F801080` aliased onto RAM offset `0x1080` — so every sector read nulled
+   live code. Fixed: mask to physical, ignore ranges that cannot hold code, clamp the backscan
+   to the containing 64KB page, and skip entries that are already clear.
 
 3. **The per-block round trip into C++ is the real suspect.** Blocks end at branches, IOP code
    branches every few instructions, and every block return goes through the C++ loop in
