@@ -98,6 +98,20 @@ void armBeginStackFrame(bool save_fpr);
 void armEndStackFrame(bool save_fpr);
 bool armIsCalleeSavedRegister(int reg);
 
+/// Emits the two-level block lookup both CPU recompilers dispatch through:
+///
+///     u32 pc = *pc_ptr;
+///     void** base = (void**)lut[pc >> 16];
+///     goto base[pc >> 2];
+///
+/// Ends in an indirect branch, so this tail-jumps rather than returning; LR is
+/// left alone and the dispatched block's own RET unwinds to whoever entered the
+/// dispatcher. Clobbers RXARG1-RXARG3 and RXVIXLSCRATCH.
+///
+/// `lut` is expected to be biased the way the x86 recompilers bias theirs, so
+/// that indexing it by `pc >> 2` lands on the right entry.
+void armEmitBlockDispatch(const void* pc_ptr, const void* lut);
+
 /// Repoints an already-emitted direct branch at `branch_address` to `target`.
 ///
 /// Block linking emits a branch before the block it jumps to has been compiled,

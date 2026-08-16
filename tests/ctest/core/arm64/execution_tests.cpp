@@ -19,6 +19,7 @@
 #include <gtest/gtest.h>
 
 #include <cstring>
+#include <iterator>
 
 namespace a64 = vixl::aarch64;
 
@@ -79,6 +80,27 @@ namespace
 	// callbacks have to stay captureless.
 	u8* s_branch_site = nullptr;
 	u8* s_path_b = nullptr;
+
+	// Stand-in for a recompiler's dispatch tables. Only the first LUT entry is
+	// used, so the tests keep every guest pc below 0x10000.
+	uptr s_dispatch_lut[4] = {};
+	uptr s_block_table[64] = {};
+	u32 s_dispatch_pc = 0;
+	u8* s_block_one = nullptr;
+	u8* s_block_two = nullptr;
+	u8* s_block_poison = nullptr;
+
+	// Fills every slot with a block that returns a sentinel, so a dispatch landing
+	// on the wrong entry reports a wrong value instead of branching through a null
+	// pointer. A miss is otherwise a segfault, which says nothing about where it
+	// went wrong.
+	void PoisonBlockTable(uptr* table, size_t count)
+	{
+		for (size_t i = 0; i < count; i++)
+			table[i] = reinterpret_cast<uptr>(s_block_poison);
+	}
+
+	constexpr int POISON_RESULT = 99;
 
 	// Fixture so a failure to obtain JIT memory is reported once, clearly, rather
 	// than as a crash inside generated code.
@@ -240,6 +262,81 @@ TEST_F(ArmExecutionTest, CondBranchTakesBothPaths)
 
 	EXPECT_EQ(fn(0), 1);
 	EXPECT_EQ(fn(7), 2);
+}
+
+TEST_F(ArmExecutionTest, BlockDispatchReachesTheBlockForThePC)
+{
+	// Entry is the dispatch sequence itself; the two blocks are emitted after it
+	// and reached only through the LUT. Because dispatch tail-jumps, each block's
+	// own RET returns straight to this caller.
+	const auto fn = Generate<int (*)()>(m_buffer, []() {
+		armEmitBlockDispatch(&s_dispatch_pc, s_dispatch_lut);
+
+		s_block_one = armGetCurrentCodePointer();
+		armAsm->Mov(RWRET, 11);
+		armAsm->Ret();
+
+		s_block_two = armGetCurrentCodePointer();
+		armAsm->Mov(RWRET, 22);
+		armAsm->Ret();
+
+		s_block_poison = armGetCurrentCodePointer();
+		armAsm->Mov(RWRET, POISON_RESULT);
+		armAsm->Ret();
+	});
+
+	s_dispatch_lut[0] = reinterpret_cast<uptr>(s_block_table);
+	PoisonBlockTable(s_block_table, std::size(s_block_table));
+	s_block_table[0x40 >> 2] = reinterpret_cast<uptr>(s_block_one);
+	s_block_table[0x80 >> 2] = reinterpret_cast<uptr>(s_block_two);
+
+	// Two different guest pcs must select two different blocks -- with only one
+	// entry populated the index arithmetic could be wrong and still look right.
+	s_dispatch_pc = 0x40;
+	EXPECT_EQ(fn(), 11);
+
+	s_dispatch_pc = 0x80;
+	EXPECT_EQ(fn(), 22);
+}
+
+TEST_F(ArmExecutionTest, BlockDispatchUsesTheHighBitsOfThePC)
+{
+	// The upper 16 bits select the LUT page. Bias the second page's base so that
+	// indexing it by (pc >> 2) lands on the same table slot, which is how the
+	// recompilers' LUTs are set up.
+	static uptr second_page_table[64] = {};
+
+	const auto fn = Generate<int (*)()>(m_buffer, []() {
+		armEmitBlockDispatch(&s_dispatch_pc, s_dispatch_lut);
+
+		s_block_one = armGetCurrentCodePointer();
+		armAsm->Mov(RWRET, 11);
+		armAsm->Ret();
+
+		s_block_two = armGetCurrentCodePointer();
+		armAsm->Mov(RWRET, 22);
+		armAsm->Ret();
+
+		s_block_poison = armGetCurrentCodePointer();
+		armAsm->Mov(RWRET, POISON_RESULT);
+		armAsm->Ret();
+	});
+
+	s_dispatch_lut[0] = reinterpret_cast<uptr>(s_block_table);
+	PoisonBlockTable(s_block_table, std::size(s_block_table));
+	PoisonBlockTable(second_page_table, std::size(second_page_table));
+	s_block_table[0x40 >> 2] = reinterpret_cast<uptr>(s_block_one);
+
+	// Page 1 covers pc 0x10000..0x1FFFF, so bias its base back by that page's
+	// worth of entries.
+	s_dispatch_lut[1] = reinterpret_cast<uptr>(second_page_table) - ((0x10000 >> 2) * sizeof(uptr));
+	second_page_table[0x40 >> 2] = reinterpret_cast<uptr>(s_block_two);
+
+	s_dispatch_pc = 0x40;
+	EXPECT_EQ(fn(), 11);
+
+	s_dispatch_pc = 0x10040;
+	EXPECT_EQ(fn(), 22);
 }
 
 TEST_F(ArmExecutionTest, PatchBranchRetargetsAnUnconditionalBranch)

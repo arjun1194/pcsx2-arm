@@ -332,6 +332,29 @@ bool armIsCalleeSavedRegister(int reg)
 	return (reg >= 19);
 }
 
+void armEmitBlockDispatch(const void* pc_ptr, const void* lut)
+{
+	// A 32-bit load zero-extends, so the X form of the same register holds the pc
+	// with a clean upper half and the rest of the arithmetic can stay 64-bit.
+	armMoveAddressToReg(RXVIXLSCRATCH, pc_ptr);
+	armAsm->Ldr(RWARG1, a64::MemOperand(RXVIXLSCRATCH));
+
+	// base = lut[pc >> 16]
+	armAsm->Lsr(RXARG2, RXARG1, 16);
+	armMoveAddressToReg(RXVIXLSCRATCH, lut);
+	armAsm->Ldr(RXARG3, a64::MemOperand(RXVIXLSCRATCH, RXARG2, a64::LSL, 3));
+
+	// target = base[pc >> 2]
+	//
+	// x86 reaches this with a single `jmp [base + pc*2]`, but AArch64 only allows
+	// a register offset to be scaled by 0 or by the access size, so a *2 scale on
+	// an 8-byte load is not encodable. Shifting the pc down by 2 first and scaling
+	// by 8 addresses the same entry for any 4-byte-aligned pc.
+	armAsm->Lsr(RXARG1, RXARG1, 2);
+	armAsm->Ldr(RXVIXLSCRATCH, a64::MemOperand(RXARG3, RXARG1, a64::LSL, 3));
+	armAsm->Br(RXVIXLSCRATCH);
+}
+
 bool armPatchBranch(void* branch_address, const void* target)
 {
 	u32 insn;
