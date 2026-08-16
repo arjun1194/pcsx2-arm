@@ -663,8 +663,7 @@ void VMManager::LoadCoreSettings(SettingsInterface& si)
 	// which skips EE cache emulation in vtlb and leaves fastmem mappings installed
 	// against an unimplemented backpatch handler. Only EmuConfig is touched, so the
 	// user's saved settings survive and take effect once the recompilers exist.
-	if (!AreRecompilersAvailable())
-		EmuConfig.Cpu.Recompiler.DisableRecompilers();
+	EmuConfig.Cpu.Recompiler.DisableUnavailableRecompilers();
 
 	// Achievements hardcore mode disallows setting some configuration options.
 	EnforceAchievementsChallengeModeSettings();
@@ -2673,9 +2672,14 @@ void VMManager::LogCPUCapabilities()
 
 void VMManager::InitializeCPUProviders()
 {
-#ifdef _M_X86 // TODO(Stenzek): Remove me once EE/VU/IOP recs are added.
-	recCpu.Reserve();
+	// The IOP recompiler exists on every architecture, so it is reserved
+	// unconditionally. Reserve() is what allocates its code pointer and block
+	// lookup tables; skipping it leaves those null and the first block lookup
+	// walks a wild pointer.
 	psxRec.Reserve();
+
+#ifdef _M_X86 // TODO(Stenzek): Remove me once EE/VU recs are added.
+	recCpu.Reserve();
 
 	CpuMicroVU0.Reserve();
 	CpuMicroVU1.Reserve();
@@ -2697,11 +2701,12 @@ void VMManager::ShutdownCPUProviders()
 		dVifRelease(0);
 	}
 
-#ifdef _M_X86 // TODO(Stenzek): Remove me once EE/VU/IOP recs are added.
+	psxRec.Shutdown();
+
+#ifdef _M_X86 // TODO(Stenzek): Remove me once EE/VU recs are added.
 	CpuMicroVU1.Shutdown();
 	CpuMicroVU0.Shutdown();
 
-	psxRec.Shutdown();
 	recCpu.Shutdown();
 #else
 	// See the comment in the InitializeCPUProviders for an explaination why we
@@ -2729,8 +2734,9 @@ void VMManager::UpdateCPUImplementations()
 	CpuVU0 = EmuConfig.Cpu.Recompiler.EnableVU0 ? static_cast<BaseVUmicroCPU*>(&CpuMicroVU0) : static_cast<BaseVUmicroCPU*>(&CpuIntVU0);
 	CpuVU1 = EmuConfig.Cpu.Recompiler.EnableVU1 ? static_cast<BaseVUmicroCPU*>(&CpuMicroVU1) : static_cast<BaseVUmicroCPU*>(&CpuIntVU1);
 #else
+	// No ARM64 EE or microVU recompiler yet, but the IOP has one.
 	Cpu = &intCpu;
-	psxCpu = &psxInt;
+	psxCpu = CHECK_IOPREC ? &psxRec : &psxInt;
 
 	CpuVU0 = &CpuIntVU0;
 	CpuVU1 = &CpuIntVU1;

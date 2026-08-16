@@ -1,6 +1,7 @@
 # ARM64 Recompiler Port — Staging Plan
 
-**Status:** in progress. Steps 1 and 2a are landed; the rest is planned work.
+**Status:** in progress. Steps 1, 2a and 2c are landed, and step 3 has a working first cut that
+boots the BIOS. Step 2b is blocked; the rest is planned work.
 
 This document exists because the dependency order in the original port plan does not hold up
 against the code. It records what the mismatch is, the evidence for it, and the corrected
@@ -109,8 +110,8 @@ because a 15,000-line PR does not get reviewed.
 | 1 | ARM64 codegen test harness | **done** | — |
 | 2a | Platform capability gate (`AreRecompilersAvailable`) | **done** | — |
 | 2b | Non-fatal JIT memory allocation | **blocked** — see §4.1 | 2a, SW renderer + VIF fallbacks |
-| 2c | Shared codegen infrastructure: register allocation, block cache, dispatcher, thunk/trampoline emission | **in progress** — execution test substrate landed | 1 |
-| 3 | IOP recompiler (`iR3000A`) — first end-to-end proof that recompiled code runs | planned | 2c |
+| 2c | Shared codegen infrastructure: block cache, branch patching, dispatch, entry/exit | **done** | 1 |
+| 3 | IOP recompiler (`iR3000A`) — first end-to-end proof that recompiled code runs | **first cut done** — boots the BIOS; opcodes still delegate to the interpreter | 2c |
 | 4 | vtlb slow-path emitters (`vtlb_DynGenRead`/`Write`, dispatchers) | planned | 2c |
 | 5 | EE recompiler core: branches, load/store, mult/div | planned | 4 |
 | 6 | Fastmem + `vtlb_DynBackpatchLoadStore` | planned | 5 |

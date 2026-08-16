@@ -1,0 +1,362 @@
+// SPDX-FileCopyrightText: 2002-2026 PCSX2 Dev Team
+// SPDX-License-Identifier: GPL-3.0
+
+// ARM64 IOP (R3000A) recompiler.
+//
+// This is the first cut, and it is deliberately conservative: each guest
+// instruction is compiled into a direct call to the interpreter's handler for
+// that opcode, with psxRegs.code / psxRegs.pc / psxRegs.cycle set up inline the
+// way execI() would. Semantics therefore come from the interpreter, which is the
+// reference implementation, and the win is only from hoisting the work that
+// execI() does per instruction at runtime -- the iopMemRead32() fetch, the
+// opcode shift, and the dispatch loop -- into compile time.
+//
+// That is a modest speedup on its own. What it buys is the scaffolding: block
+// cache, invalidation and entry/exit are all in place, so individual opcodes can
+// be given native ARM64 implementations one at a time, each verified against the
+// interpreter, without any further structural work.
+
+#include "arm64/AsmHelpers.h"
+
+#include "BaseblockEx.h"
+#include "Config.h"
+#include "IopBios.h"
+#include "IopHw.h"
+#include "IopMem.h"
+#include "Memory.h"
+#include "R3000A.h"
+
+#include "common/Console.h"
+#include "common/HeapArray.h"
+#include "common/HostSys.h"
+
+#include <cstring>
+
+namespace a64 = vixl::aarch64;
+
+// Blocks are capped so that a write anywhere in IOP memory only has to
+// invalidate a bounded window behind it -- see recClearIOP().
+static constexpr u32 MAX_BLOCK_INSTRUCTIONS = 128;
+static constexpr u32 MAX_BLOCK_BYTES = MAX_BLOCK_INSTRUCTIONS * 4;
+
+// Enough headroom for the largest block plus its prologue/epilogue.
+static constexpr u32 BLOCK_SAFETY_MARGIN = 64 * 1024;
+
+static uptr psxRecLUT[0x10000];
+static u32 psxhwLUT[0x10000];
+
+static DynamicHeapArray<BASEBLOCK, 4096> recLutReserve;
+static size_t recLutEntries;
+static bool extraRam = false;
+
+static BASEBLOCK* recRAM;
+static BASEBLOCK* recROM;
+static BASEBLOCK* recROM1;
+static BASEBLOCK* recROM2;
+
+static u8* recPtr;
+static u8* recPtrEnd;
+
+// Set by every compiled block as it returns: non-zero when the block ended on an
+// instruction that can redirect control flow, which is the recompiler's
+// equivalent of the interpreter's `branch2`.
+static u32 s_block_ended_on_branch;
+
+static __fi BASEBLOCK* PSX_GETBLOCK(u32 pc)
+{
+	return PC_GETBLOCK_(pc, psxRecLUT);
+}
+
+// True for any instruction whose handler can change psxRegs.pc. Compiled code
+// writes pc before each instruction, so anything that redirects flow has to end
+// the block -- otherwise the next instruction would overwrite the new pc.
+//
+// The default arm ends the block for anything not positively known to be safe.
+// Short blocks cost performance; guessing wrong costs correctness.
+static bool IsBlockEnd(u32 code)
+{
+	const u32 op = code >> 26;
+	switch (op)
+	{
+		case 0x00: // SPECIAL
+		{
+			const u32 funct = code & 0x3F;
+			// JR, JALR, SYSCALL, BREAK.
+			return (funct == 0x08 || funct == 0x09 || funct == 0x0C || funct == 0x0D);
+		}
+
+		case 0x01: // REGIMM: BLTZ / BGEZ / BLTZAL / BGEZAL
+		case 0x02: // J
+		case 0x03: // JAL
+		case 0x04: // BEQ
+		case 0x05: // BNE
+		case 0x06: // BLEZ
+		case 0x07: // BGTZ
+			return true;
+
+		// Coprocessor opcodes carry their own branches (BCzF/BCzT) and RFE, so
+		// they are not worth decoding further here.
+		case 0x10:
+		case 0x11:
+		case 0x12:
+		case 0x13:
+			return true;
+
+		default:
+			// ALU immediate, loads and stores cannot redirect flow.
+			return !((op >= 0x08 && op <= 0x0F) || (op >= 0x20 && op <= 0x26) || (op >= 0x28 && op <= 0x2E));
+	}
+}
+
+// execI() applies this before executing the instruction at 0x1630. Compiled code
+// calls it only for that exact pc, so the check costs nothing everywhere else.
+static void iopIrxHackCheck()
+{
+	if (EmuConfig.CurrentIRX.length() > 3 && iopMemRead32(0x20018) == 0x1F)
+		iopMemWrite32(0x20094, 0xbffc0000);
+}
+
+// Emits the equivalent of one execI() iteration.
+static void recEmitInstruction(u32 pc, u32 code)
+{
+	if (pc == 0x1630)
+		armEmitCall(reinterpret_cast<const void*>(&iopIrxHackCheck));
+
+	// psxRegs.code = code
+	armAsm->Mov(RWARG1, code);
+	armMoveAddressToReg(RXARG2, &psxRegs.code);
+	armAsm->Str(RWARG1, a64::MemOperand(RXARG2));
+
+	// psxRegs.pc = pc + 4. Handlers read this as the delay slot address, and
+	// doBranch() executes the delay slot itself, so a branch handler leaves pc at
+	// its final target.
+	armAsm->Mov(RWARG1, pc + 4);
+	armMoveAddressToReg(RXARG2, &psxRegs.pc);
+	armAsm->Str(RWARG1, a64::MemOperand(RXARG2));
+
+	// psxRegs.cycle++
+	armMoveAddressToReg(RXARG2, &psxRegs.cycle);
+	armAsm->Ldr(RWARG1, a64::MemOperand(RXARG2));
+	armAsm->Add(RWARG1, RWARG1, 1);
+	armAsm->Str(RWARG1, a64::MemOperand(RXARG2));
+
+	// psxBSC[op]()
+	//
+	// Loaded indirectly rather than baked in: psxBSC is a mutable table, and
+	// binding its current contents at compile time would silently outlive any
+	// change to it.
+	armMoveAddressToReg(RXVIXLSCRATCH, &psxBSC[code >> 26]);
+	armAsm->Ldr(RXVIXLSCRATCH, a64::MemOperand(RXVIXLSCRATCH));
+	armAsm->Blr(RXVIXLSCRATCH);
+}
+
+// Compiles the block starting at `startpc` and returns its entry point.
+static u8* recRecompileBlock(u32 startpc)
+{
+	armSetAsmPtr(recPtr, static_cast<size_t>(recPtrEnd - recPtr), nullptr);
+	u8* const entry = armStartBlock();
+
+	// Blocks are ordinary AAPCS64 functions that call out to handlers, so only
+	// FP and LR need saving; no callee-saved register is touched.
+	armAsm->Stp(a64::x29, a64::lr, a64::MemOperand(a64::sp, -16, a64::PreIndex));
+
+	u32 pc = startpc;
+	bool ended_on_branch = false;
+
+	for (u32 i = 0; i < MAX_BLOCK_INSTRUCTIONS; i++)
+	{
+		const u32 code = iopMemRead32(pc);
+		recEmitInstruction(pc, code);
+		pc += 4;
+
+		if (IsBlockEnd(code))
+		{
+			ended_on_branch = true;
+			break;
+		}
+
+		// Keep 0x1630 at a block boundary is unnecessary -- the hack is emitted
+		// inline above -- but a block must not run off the end of its 64KB page,
+		// because the LUT maps pages independently.
+		if ((pc & 0xFFFF) == 0)
+			break;
+	}
+
+	armAsm->Mov(RWARG1, ended_on_branch ? 1 : 0);
+	armMoveAddressToReg(RXARG2, &s_block_ended_on_branch);
+	armAsm->Str(RWARG1, a64::MemOperand(RXARG2));
+
+	armAsm->Ldp(a64::x29, a64::lr, a64::MemOperand(a64::sp, 16, a64::PostIndex));
+	armAsm->Ret();
+
+	recPtr = armEndBlock();
+
+	PSX_GETBLOCK(startpc)->SetFnptr(reinterpret_cast<uptr>(entry));
+	return entry;
+}
+
+static void recResetIOP();
+
+static __fi void recExecuteBlockAt(u32 pc)
+{
+	// Out of room for another block: start over rather than overrun the cache.
+	if ((recPtrEnd - recPtr) < static_cast<ptrdiff_t>(BLOCK_SAFETY_MARGIN))
+		recResetIOP();
+
+	uptr fnptr = PSX_GETBLOCK(pc)->GetFnptr();
+	if (fnptr == 0)
+		fnptr = reinterpret_cast<uptr>(recRecompileBlock(pc));
+
+	reinterpret_cast<void (*)()>(fnptr)();
+}
+
+static void recReserveRAM()
+{
+	// One BASEBLOCK per 4-byte-aligned address, since every one of them is a
+	// legal branch target.
+	recLutEntries = ((Ps2MemSize::ExposedIopRam + Ps2MemSize::Rom + Ps2MemSize::Rom1 + Ps2MemSize::Rom2) / 4);
+
+	if (recLutReserve.size() != recLutEntries)
+		recLutReserve.resize(recLutEntries);
+
+	BASEBLOCK* curpos = recLutReserve.data();
+	recRAM = curpos;
+	curpos += (Ps2MemSize::ExposedIopRam / 4);
+	recROM = curpos;
+	curpos += (Ps2MemSize::Rom / 4);
+	recROM1 = curpos;
+	curpos += (Ps2MemSize::Rom1 / 4);
+	recROM2 = curpos;
+}
+
+static void recReserve()
+{
+	recPtr = SysMemory::GetIOPRec();
+	recPtrEnd = SysMemory::GetIOPRecEnd() - BLOCK_SAFETY_MARGIN;
+
+	recReserveRAM();
+}
+
+static void recResetIOP()
+{
+	DevCon.WriteLn("iR3000A ARM64 recompiler reset.");
+
+	if (CHECK_EXTRAMEM != extraRam)
+	{
+		recReserveRAM();
+		extraRam = !extraRam;
+	}
+
+	recPtr = SysMemory::GetIOPRec();
+
+	std::memset(recLutReserve.data(), 0, recLutEntries * sizeof(BASEBLOCK));
+
+	// Anything not backed by RAM or ROM stays pointed at the RAM table; those
+	// entries are never reached, because recExecuteBlockAt() is only called for
+	// addresses the interpreter would have executed.
+	for (int i = 0; i < 0x10000; i++)
+		recLUT_SetPage(psxRecLUT, psxhwLUT, recRAM, i, 0, 0);
+
+	// The IOP works in 64KB pages, mirrored at 0x0000, 0x8000 and 0xa000.
+	for (int i = 0; i < 0x80; i++)
+	{
+		const u32 mask = (Ps2MemSize::ExposedIopRam / _64kb) - 1;
+		recLUT_SetPage(psxRecLUT, psxhwLUT, recRAM, 0x0000, i, i & mask);
+		recLUT_SetPage(psxRecLUT, psxhwLUT, recRAM, 0x8000, i, i & mask);
+		recLUT_SetPage(psxRecLUT, psxhwLUT, recRAM, 0xa000, i, i & mask);
+	}
+
+	for (int i = 0x1fc0; i < 0x2000; i++)
+	{
+		recLUT_SetPage(psxRecLUT, psxhwLUT, recROM, 0x0000, i, i - 0x1fc0);
+		recLUT_SetPage(psxRecLUT, psxhwLUT, recROM, 0x8000, i, i - 0x1fc0);
+		recLUT_SetPage(psxRecLUT, psxhwLUT, recROM, 0xa000, i, i - 0x1fc0);
+	}
+
+	for (int i = 0x1e00; i < 0x1e40; i++)
+	{
+		recLUT_SetPage(psxRecLUT, psxhwLUT, recROM1, 0x0000, i, i - 0x1e00);
+		recLUT_SetPage(psxRecLUT, psxhwLUT, recROM1, 0x8000, i, i - 0x1e00);
+		recLUT_SetPage(psxRecLUT, psxhwLUT, recROM1, 0xa000, i, i - 0x1e00);
+	}
+
+	for (int i = 0x1e40; i < 0x1e48; i++)
+	{
+		recLUT_SetPage(psxRecLUT, psxhwLUT, recROM2, 0x0000, i, i - 0x1e40);
+		recLUT_SetPage(psxRecLUT, psxhwLUT, recROM2, 0x8000, i, i - 0x1e40);
+		recLUT_SetPage(psxRecLUT, psxhwLUT, recROM2, 0xa000, i, i - 0x1e40);
+	}
+
+	s_block_ended_on_branch = 0;
+}
+
+static void recClearIOP(u32 addr, u32 size)
+{
+	// `size` is a count of instructions. A block starting before `addr` may still
+	// cover it, and blocks are capped at MAX_BLOCK_INSTRUCTIONS, so clearing that
+	// much extra in front is enough to catch every one of them without having to
+	// track block extents. It over-invalidates, but only by a bounded amount, and
+	// the stale code is simply never entered again.
+	const u32 end = addr + (size * 4);
+	const u32 start = (addr > MAX_BLOCK_BYTES) ? (addr - MAX_BLOCK_BYTES) : 0;
+
+	for (u32 pc = start; pc < end; pc += 4)
+		PSX_GETBLOCK(pc)->SetFnptr(0);
+}
+
+static void recShutdown()
+{
+	recLutReserve.deallocate();
+	recPtr = nullptr;
+	recPtrEnd = nullptr;
+}
+
+static s32 recExecuteBlock(s32 eeCycles)
+{
+	psxRegs.iopBreak = 0;
+	psxRegs.iopCycleEE = eeCycles;
+	u64 lastIOPCycle = 0;
+
+	// Structurally identical to intExecuteBlock(); only the inner loop differs,
+	// running compiled blocks instead of execI(). Cycle accounting is left alone
+	// so the recompiler cannot drift from the interpreter's timing.
+	while (psxRegs.iopCycleEE > 0)
+	{
+		lastIOPCycle = psxRegs.cycle;
+
+		if ((psxHu32(HW_ICFG) & 8) && ((psxRegs.pc & 0x1fffffffU) == 0xa0 ||
+										  (psxRegs.pc & 0x1fffffffU) == 0xb0 ||
+										  (psxRegs.pc & 0x1fffffffU) == 0xc0))
+		{
+			psxBiosCall();
+		}
+
+		s_block_ended_on_branch = 0;
+		while (!s_block_ended_on_branch)
+			recExecuteBlockAt(psxRegs.pc);
+
+		if ((psxHu32(HW_ICFG) & (1 << 3)))
+		{
+			// F = gcd(PS2CLK, PSXCLK) = 230400
+			const u32 cnum = 1280; // PS2CLK / F
+			const u32 cdenom = 147; // PSXCLK / F
+
+			const u32 t = ((cnum * (psxRegs.cycle - lastIOPCycle)) + psxRegs.iopCycleEECarry);
+			psxRegs.iopCycleEE -= t / cdenom;
+			psxRegs.iopCycleEECarry = t % cdenom;
+		}
+		else
+		{
+			psxRegs.iopCycleEE -= (psxRegs.cycle - lastIOPCycle) * 8;
+		}
+	}
+
+	return psxRegs.iopBreak + psxRegs.iopCycleEE;
+}
+
+R3000Acpu psxRec = {
+	recReserve,
+	recResetIOP,
+	recExecuteBlock,
+	recClearIOP,
+	recShutdown};

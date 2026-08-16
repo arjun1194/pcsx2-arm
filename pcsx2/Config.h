@@ -661,11 +661,12 @@ struct Pcsx2Config
 		RecompilerOptions();
 		void ApplySanityCheck();
 
-		/// Clears the options that need a recompiler backend to mean anything.
+		/// Clears the options whose backend does not exist on this host, so the
+		/// CHECK_* macros report what is running rather than what was requested.
 		/// Interpreter-side settings are deliberately left alone -- EnableEECache in
 		/// particular, since cache emulation is gated on !CHECK_EEREC and so only
-		/// runs when the recompilers are off.
-		void DisableRecompilers();
+		/// runs when the EE recompiler is off.
+		void DisableUnavailableRecompilers();
 
 		void LoadSave(SettingsWrapper& wrap);
 
@@ -1503,15 +1504,17 @@ namespace EmuFolders
 #define REC_VU1 false
 #endif
 #define INSTANT_VU1 (EmuConfig.Speedhacks.vu1Instant)
-/// Returns true when this host can actually execute recompiled code. Today that is
-/// purely a build-time question, since the EE/VU/IOP recompilers are only implemented
-/// for x86-64, but it is also where a runtime check belongs for platforms that will
-/// map JIT memory and then refuse to execute it -- iOS without the dynamic-codesigning
-/// entitlement, hardened Linux, locked-down Windows.
+/// Whether each recompiler backend exists for this host. These are build-time
+/// questions today, but they are also where a runtime check belongs for platforms
+/// that will map JIT memory and then refuse to execute it -- iOS without the
+/// dynamic-codesigning entitlement, hardened Linux, locked-down Windows.
 ///
-/// VMManager::LoadCoreSettings() clamps the recompiler settings against this, so the
-/// CHECK_* macros below describe what is really running rather than what was asked for.
-bool AreRecompilersAvailable();
+/// VMManager::LoadCoreSettings() clamps the recompiler settings against these, so
+/// the CHECK_* macros below describe what is really running rather than what was
+/// asked for.
+bool IsEERecompilerAvailable();
+bool IsIOPRecompilerAvailable();
+bool IsVURecompilerAvailable();
 
 #define CHECK_EEREC (EmuConfig.Cpu.Recompiler.EnableEE)
 #define CHECK_CACHE (EmuConfig.Cpu.Recompiler.EnableEECache)

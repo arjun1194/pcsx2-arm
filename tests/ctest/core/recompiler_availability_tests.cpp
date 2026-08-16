@@ -7,17 +7,22 @@
 
 TEST(RecompilerAvailabilityTests, MatchesBuildArchitecture)
 {
-	// The recompilers only exist for x86-64 right now. This is the single place the
-	// rest of the core asks whether recompiled code can run, so it has to track the
-	// set of backends actually compiled in.
+	// These are the single place the rest of the core asks which recompilers can
+	// run, so they have to track the backends actually compiled in.
+	//
+	// The IOP recompiler exists on both architectures; the EE and VU ones are
+	// still x86-only.
+	EXPECT_TRUE(IsIOPRecompilerAvailable());
 #ifdef _M_X86
-	EXPECT_TRUE(AreRecompilersAvailable());
+	EXPECT_TRUE(IsEERecompilerAvailable());
+	EXPECT_TRUE(IsVURecompilerAvailable());
 #else
-	EXPECT_FALSE(AreRecompilersAvailable());
+	EXPECT_FALSE(IsEERecompilerAvailable());
+	EXPECT_FALSE(IsVURecompilerAvailable());
 #endif
 }
 
-TEST(RecompilerAvailabilityTests, DisableRecompilersClearsBackendOptions)
+TEST(RecompilerAvailabilityTests, DisableUnavailableClearsOnlyMissingBackends)
 {
 	Pcsx2Config::RecompilerOptions opts;
 
@@ -28,25 +33,28 @@ TEST(RecompilerAvailabilityTests, DisableRecompilersClearsBackendOptions)
 	ASSERT_TRUE(opts.EnableVU1);
 	ASSERT_TRUE(opts.EnableFastmem);
 
-	opts.DisableRecompilers();
+	opts.DisableUnavailableRecompilers();
 
-	EXPECT_FALSE(opts.EnableEE);
-	EXPECT_FALSE(opts.EnableIOP);
-	EXPECT_FALSE(opts.EnableVU0);
-	EXPECT_FALSE(opts.EnableVU1);
+	// Each option must survive exactly when its backend exists -- clamping one
+	// recompiler must not take an unrelated one with it.
+	EXPECT_EQ(opts.EnableEE, IsEERecompilerAvailable());
+	EXPECT_EQ(opts.EnableIOP, IsIOPRecompilerAvailable());
+	EXPECT_EQ(opts.EnableVU0, IsVURecompilerAvailable());
+	EXPECT_EQ(opts.EnableVU1, IsVURecompilerAvailable());
 
-	// Fastmem has to go too: vtlb_ResetFastmem() is gated on it, and the fault path
-	// it installs ends in vtlb_DynBackpatchLoadStore(), which only exists on x86.
-	EXPECT_FALSE(opts.EnableFastmem);
+	// Fastmem is tied to the EE recompiler: vtlb_ResetFastmem() is gated on it,
+	// and the fault path it installs ends in vtlb_DynBackpatchLoadStore(), which
+	// only exists on x86.
+	EXPECT_EQ(opts.EnableFastmem, IsEERecompilerAvailable());
 }
 
-TEST(RecompilerAvailabilityTests, DisableRecompilersKeepsInterpreterOptions)
+TEST(RecompilerAvailabilityTests, DisableUnavailableKeepsInterpreterOptions)
 {
 	Pcsx2Config::RecompilerOptions opts;
 	opts.EnableEECache = true;
 	opts.PauseOnTLBMiss = true;
 
-	opts.DisableRecompilers();
+	opts.DisableUnavailableRecompilers();
 
 	// EE cache emulation is an interpreter feature -- vtlb only consults the cache
 	// when !CHECK_EEREC -- so clamping the recompilers must not take it with them.
@@ -54,7 +62,7 @@ TEST(RecompilerAvailabilityTests, DisableRecompilersKeepsInterpreterOptions)
 	EXPECT_TRUE(opts.PauseOnTLBMiss);
 }
 
-TEST(RecompilerAvailabilityTests, DisableRecompilersLeavesClampModesAlone)
+TEST(RecompilerAvailabilityTests, DisableUnavailableLeavesClampModesAlone)
 {
 	// The FPU/VU clamping modes describe arithmetic behaviour shared with the
 	// interpreters, so they are not the recompilers' to clear.
@@ -62,22 +70,22 @@ TEST(RecompilerAvailabilityTests, DisableRecompilersLeavesClampModesAlone)
 	const u32 ee_clamp = opts.GetEEClampMode();
 	const u32 vu_clamp = opts.GetVUClampMode();
 
-	opts.DisableRecompilers();
+	opts.DisableUnavailableRecompilers();
 
 	EXPECT_EQ(opts.GetEEClampMode(), ee_clamp);
 	EXPECT_EQ(opts.GetVUClampMode(), vu_clamp);
 }
 
-TEST(RecompilerAvailabilityTests, DisableRecompilersIsIdempotent)
+TEST(RecompilerAvailabilityTests, DisableUnavailableIsIdempotent)
 {
 	// LoadCoreSettings() runs on every settings change, so the clamp is applied
 	// repeatedly over the lifetime of a session.
 	Pcsx2Config::RecompilerOptions once;
-	once.DisableRecompilers();
+	once.DisableUnavailableRecompilers();
 
 	Pcsx2Config::RecompilerOptions twice;
-	twice.DisableRecompilers();
-	twice.DisableRecompilers();
+	twice.DisableUnavailableRecompilers();
+	twice.DisableUnavailableRecompilers();
 
 	EXPECT_TRUE(once == twice);
 }
