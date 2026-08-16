@@ -512,6 +512,39 @@ TEST_F(IopRecompilerTest, UnalignedStoresMatchInterpreter)
 	}
 }
 
+TEST_F(IopRecompilerTest, PureRegisterOpsAreNativelyImplemented)
+{
+	// Blocks skip the pc and cycle updates ahead of anything iopRecOpIsPureRegister()
+	// accepts. If one of those were not actually implemented natively, it would
+	// fall through to an interpreter handler that then read a stale pc -- so every
+	// opcode the predicate accepts has to have a native implementation.
+	//
+	// Sweeping the encoding space is cheap and does not go stale the way a
+	// hand-written list would.
+	for (u32 op = 0; op < 64; op++)
+	{
+		for (u32 funct = 0; funct < 64; funct++)
+		{
+			const u32 code = (op << 26) | (1u << 21) | (2u << 16) | (3u << 11) | funct;
+			if (!iopRecOpIsPureRegister(code))
+				continue;
+
+			EXPECT_TRUE(iopRecEmitNativeOpIsSupported(code))
+				<< "op " << std::hex << op << " funct " << funct
+				<< " is treated as pure-register but has no native implementation";
+
+			// And it must genuinely be register-only: no load or store may be here,
+			// because those call handlers that can read the cycle counter.
+			EXPECT_FALSE(op >= 0x20 && op <= 0x2E)
+				<< "op " << std::hex << op << " reaches memory but is treated as pure";
+		}
+
+		// Non-SPECIAL opcodes ignore funct, so one pass is enough.
+		if (op != 0)
+			continue;
+	}
+}
+
 TEST_F(IopRecompilerTest, TrappingAndMemoryOpsAreNotClaimed)
 {
 	// ADD, ADDI and SUB trap on signed overflow. Claiming them natively would

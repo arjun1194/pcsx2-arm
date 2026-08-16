@@ -25,3 +25,10 @@
 /// Exposed for the differential tests, which drive it directly rather than
 /// through a compiled block.
 bool iopRecEmitNativeOp(u32 code, const vixl::aarch64::Register& regs);
+
+/// True for instructions that are implemented natively and touch nothing but the
+/// register file. Compiled blocks use this to defer the pc and cycle bookkeeping
+/// across runs of them, settling it at the first instruction that could observe
+/// either. Anything not covered natively must report false, or a handler would
+/// read a stale pc.
+bool iopRecOpIsPureRegister(u32 code);

@@ -568,6 +568,51 @@ bool iopRecEmitNativeOp(u32 code, const a64::Register& regs)
 	}
 }
 
+// True for instructions that are implemented natively *and* touch nothing but
+// the register file. Those never observe psxRegs.pc or psxRegs.cycle, so the
+// bookkeeping around them can be deferred and folded into the next instruction
+// that does.
+//
+// Being wrong in the conservative direction only costs a flush that was not
+// needed. Being wrong the other way would let a handler read a stale pc, so
+// anything not listed here is assumed to need the state up to date --
+// PureRegisterOpsAreNativelyImplemented asserts every entry really is native.
+bool iopRecOpIsPureRegister(u32 code)
+{
+	const u32 op = code >> 26;
+	switch (op)
+	{
+		case 0x00: // SPECIAL
+		{
+			switch (code & 0x3F)
+			{
+				case 0x00: case 0x02: case 0x03: // SLL, SRL, SRA
+				case 0x04: case 0x06: case 0x07: // SLLV, SRLV, SRAV
+				case 0x10: case 0x11: case 0x12: case 0x13: // MFHI, MTHI, MFLO, MTLO
+				case 0x18: case 0x19: // MULT, MULTU
+				case 0x1A: case 0x1B: // DIV, DIVU
+				case 0x21: case 0x23: // ADDU, SUBU
+				case 0x24: case 0x25: case 0x26: case 0x27: // AND, OR, XOR, NOR
+				case 0x2A: case 0x2B: // SLT, SLTU
+					return true;
+				default:
+					return false;
+			}
+		}
+
+		case 0x09: // ADDIU
+		case 0x0A: case 0x0B: // SLTI, SLTIU
+		case 0x0C: case 0x0D: case 0x0E: // ANDI, ORI, XORI
+		case 0x0F: // LUI
+			return true;
+
+		default:
+			// Loads and stores are native but call the memory handlers, which can
+			// reach hardware registers that read the cycle counter.
+			return false;
+	}
+}
+
 // execI() applies this before executing the instruction at 0x1630. Compiled code
 // calls it only for that exact pc, so the check costs nothing everywhere else.
 static void iopIrxHackCheck()
@@ -576,22 +621,37 @@ static void iopIrxHackCheck()
 		iopMemWrite32(0x20094, 0xbffc0000);
 }
 
+// Brings psxRegs.pc and psxRegs.cycle up to date. `pending` counts the
+// instructions since the last flush, including the one about to run: execI()
+// increments the cycle counter before dispatching, so the current instruction is
+// already accounted for by the time its handler executes.
+static void recEmitFlushArchState(u32 pc, u32& pending)
+{
+	armAsm->Mov(RWARG1, pc + 4);
+	armAsm->Str(RWARG1, a64::MemOperand(REGS_BASE, offsetof(psxRegisters, pc)));
+
+	if (pending != 0)
+	{
+		// 64-bit: psxRegs.cycle is a u64, and a 32-bit update would wrap it in
+		// about two minutes of emulated time.
+		armAsm->Ldr(RXARG2, a64::MemOperand(REGS_BASE, offsetof(psxRegisters, cycle)));
+		armAsm->Add(RXARG2, RXARG2, pending);
+		armAsm->Str(RXARG2, a64::MemOperand(REGS_BASE, offsetof(psxRegisters, cycle)));
+		pending = 0;
+	}
+}
+
 // Emits the equivalent of one execI() iteration.
-static void recEmitInstruction(u32 pc, u32 code)
+static void recEmitInstruction(u32 pc, u32 code, u32& pending_cycles)
 {
 	if (pc == 0x1630)
 		armEmitCall(reinterpret_cast<const void*>(&iopIrxHackCheck));
 
-	// psxRegs.pc = pc + 4. Handlers read this as the delay slot address, and
-	// doBranch() executes the delay slot itself, so a branch handler leaves pc at
-	// its final target.
-	armAsm->Mov(RWARG1, pc + 4);
-	armAsm->Str(RWARG1, a64::MemOperand(REGS_BASE, offsetof(psxRegisters, pc)));
-
-	// psxRegs.cycle++ -- 64-bit, so the whole counter has to be updated.
-	armAsm->Ldr(RXARG2, a64::MemOperand(REGS_BASE, offsetof(psxRegisters, cycle)));
-	armAsm->Add(RXARG2, RXARG2, 1);
-	armAsm->Str(RXARG2, a64::MemOperand(REGS_BASE, offsetof(psxRegisters, cycle)));
+	// A run of pure-register instructions cannot observe pc or the cycle count, so
+	// their bookkeeping is deferred and settled here, in one go, by the first
+	// instruction that can.
+	if (!iopRecOpIsPureRegister(code))
+		recEmitFlushArchState(pc, pending_cycles);
 
 	// Instructions with a native implementation never read psxRegs.code, so the
 	// store and the call both disappear for them.
@@ -628,10 +688,16 @@ static u8* recRecompileBlock(u32 startpc)
 	u32 pc = startpc;
 	bool ended_on_branch = false;
 
+	u32 pending_cycles = 0;
+
 	for (u32 i = 0; i < MAX_BLOCK_INSTRUCTIONS; i++)
 	{
 		const u32 code = iopMemRead32(pc);
-		recEmitInstruction(pc, code);
+
+		// Counted before emitting, so a flush inside recEmitInstruction() includes
+		// the instruction it is flushing for.
+		pending_cycles++;
+		recEmitInstruction(pc, code, pending_cycles);
 		pc += 4;
 
 		if (IsBlockEnd(code))
@@ -645,6 +711,25 @@ static u8* recRecompileBlock(u32 startpc)
 		// because the LUT maps pages independently.
 		if ((pc & 0xFFFF) == 0)
 			break;
+	}
+
+	// Whatever the trailing run of pure-register instructions accumulated has to
+	// be settled before leaving. A block that ended on a branch has already had
+	// its pc set by the handler, so only the cycle count is owed; otherwise pc
+	// must point at the instruction after the block.
+	if (ended_on_branch)
+	{
+		if (pending_cycles != 0)
+		{
+			armAsm->Ldr(RXARG2, a64::MemOperand(REGS_BASE, offsetof(psxRegisters, cycle)));
+			armAsm->Add(RXARG2, RXARG2, pending_cycles);
+			armAsm->Str(RXARG2, a64::MemOperand(REGS_BASE, offsetof(psxRegisters, cycle)));
+		}
+	}
+	else
+	{
+		// pc - 4 because the loop has already stepped past the last instruction.
+		recEmitFlushArchState(pc - 4, pending_cycles);
 	}
 
 	armAsm->Mov(RWARG1, ended_on_branch ? 1 : 0);

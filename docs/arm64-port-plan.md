@@ -145,6 +145,16 @@ handler. This table is the fine-grained progress tracker for step 3.
 | Branches and jumps | — | all *(need delay-slot handling)* |
 | Coprocessor | — | all |
 
+Compiled blocks keep `&psxRegs` in x19 for their whole lifetime. GPR sits at offset 0 and
+pc/cycle a few hundred bytes in, so one callee-saved register reaches everything, and it
+survives the calls generated code makes into the handlers.
+
+Bookkeeping is deferred across runs of pure-register instructions: those cannot observe pc or
+the cycle counter, so both are settled at the first instruction that could —
+`iopRecOpIsPureRegister()` decides, and `PureRegisterOpsAreNativelyImplemented` sweeps the
+encoding space to confirm every opcode it accepts really is native. Being wrong conservatively
+costs a redundant flush; being wrong the other way would let a handler read a stale pc.
+
 Two rules govern what may be claimed natively, and both are asserted by
 `TrappingAndMemoryOpsAreNotClaimed`:
 
