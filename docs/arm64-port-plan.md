@@ -172,11 +172,10 @@ partial-success state to recover from without restructuring the reservation itse
 
 ### 4.2 Block cache vs. block linking
 
-Worth knowing before step 3. `pcsx2/x86/BaseblockEx.{h,cpp}` is **not** actually x86 code — it
-is a pure data structure (block metadata, sorted lookup, link bookkeeping) whose only x86
-references are naming: `x86size`, `GetByX86`. It includes nothing beyond `<cstring>`, `<map>`
-and `common/Assertions.h`. It does not need an ARM64 twin, only to become reachable from ARM64
-builds.
+`BaseblockEx` is **not** x86 code — it is the block cache: metadata, a sorted lookup, the
+recompiler LUT helpers (`recLUT_SetPage`, `PC_GETBLOCK_`) and link bookkeeping. Its only x86
+references are naming: `x86size`, `GetByX86`. It has been moved to `pcsx2/` and now builds on
+every architecture; it never needed an ARM64 twin.
 
 The **linking**, however, is architecture-specific. `BaseBlocks::Link()` patches a branch with
 
@@ -186,8 +185,13 @@ The **linking**, however, is architecture-specific. `BaseBlocks::Link()` patches
 
 which is an x86 `jmp rel32`. On ARM64 the displacement is counted in instructions, is 26 bits
 wide, shares its word with the opcode, and needs an explicit instruction-cache flush afterwards.
-`armPatchBranch()` in `pcsx2/arm64/AsmHelpers.cpp` provides that; wiring `BaseBlocks` to an
-architecture-neutral patch call is part of step 3.
+`armPatchBranch()` in `pcsx2/arm64/AsmHelpers.cpp` provides that, and `BaseBlocks` now routes
+both of its patch sites through an architecture-neutral `PatchLinkSite()`.
+
+Note the two architectures record link sites in different forms: x86 stores the address of the
+displacement field, ARM64 the address of the branch instruction. Each recompiler registers what
+its own patcher expects, so the conventions never meet — but a recompiler that registers the
+wrong one will corrupt code rather than fail loudly.
 
 ### Note on probing for JIT support
 
