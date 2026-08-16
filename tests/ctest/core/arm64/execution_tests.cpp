@@ -102,6 +102,8 @@ namespace
 
 	constexpr int POISON_RESULT = 99;
 
+	u8* s_exit_point = nullptr;
+
 	// Fixture so a failure to obtain JIT memory is reported once, clearly, rather
 	// than as a crash inside generated code.
 	class ArmExecutionTest : public ::testing::Test
@@ -337,6 +339,97 @@ TEST_F(ArmExecutionTest, BlockDispatchUsesTheHighBitsOfThePC)
 
 	s_dispatch_pc = 0x10040;
 	EXPECT_EQ(fn(), 22);
+}
+
+TEST_F(ArmExecutionTest, EnterDispatchAndExitRoundTrip)
+{
+	// The full entry contract the recompilers use, which the dispatch tests above
+	// deliberately sidestep by having blocks RET directly.
+	//
+	//   EnterRecompiledCode:  prologue; jump to dispatcher
+	//   <exit point>:         epilogue; ret
+	//   block:                ...; jump to <exit point>
+	//
+	// Recompiled blocks never return -- they tail-jump to each other and finally
+	// to the exit point, which is the only thing that unwinds the frame. If the
+	// prologue and epilogue disagree, or if dispatch clobbers LR, the return lands
+	// somewhere arbitrary instead of back here.
+	const auto fn = Generate<int (*)()>(m_buffer, []() {
+		armBeginStackFrame(false);
+		armEmitBlockDispatch(&s_dispatch_pc, s_dispatch_lut);
+
+		s_exit_point = armGetCurrentCodePointer();
+		armEndStackFrame(false);
+		armAsm->Ret();
+
+		s_block_one = armGetCurrentCodePointer();
+		armAsm->Mov(RWRET, 42);
+		armEmitJmp(s_exit_point);
+
+		s_block_poison = armGetCurrentCodePointer();
+		armAsm->Mov(RWRET, POISON_RESULT);
+		armEmitJmp(s_exit_point);
+	});
+
+	s_dispatch_lut[0] = reinterpret_cast<uptr>(s_block_table);
+	PoisonBlockTable(s_block_table, std::size(s_block_table));
+	s_block_table[0x40 >> 2] = reinterpret_cast<uptr>(s_block_one);
+
+	s_dispatch_pc = 0x40;
+	EXPECT_EQ(fn(), 42);
+
+	// Called twice: the frame has to be reusable, not merely survivable once.
+	EXPECT_EQ(fn(), 42);
+}
+
+TEST_F(ArmExecutionTest, EnterDispatchAndExitPreservesCalleeSavedRegisters)
+{
+	// The entry frame is what guarantees AAPCS64 across the whole recompiled
+	// region, so a block clobbering callee-saved registers must not reach C++.
+	//
+	// The check has to happen in generated code. Returning a value in w0 would
+	// prove nothing -- w0 is caller-saved, so a broken epilogue would not change
+	// it. An outer frame seeds known values and protects the real caller; the
+	// inner frame is the entry stub actually under test.
+	const auto fn = Generate<int (*)()>(m_buffer, []() {
+		armBeginStackFrame(false);
+		for (int i = 19; i <= 28; i++)
+			armAsm->Mov(armWRegister(i), 0x100 + i);
+
+		armBeginStackFrame(false);
+		armEmitBlockDispatch(&s_dispatch_pc, s_dispatch_lut);
+
+		s_exit_point = armGetCurrentCodePointer();
+		armEndStackFrame(false);
+
+		// Zero only if every callee-saved register survived the dispatched block.
+		armAsm->Mov(RWRET, a64::wzr);
+		for (int i = 19; i <= 28; i++)
+		{
+			armAsm->Mov(RWARG2, 0x100 + i);
+			armAsm->Eor(RWARG2, armWRegister(i), RWARG2);
+			armAsm->Orr(RWRET, RWRET, RWARG2);
+		}
+
+		armEndStackFrame(false);
+		armAsm->Ret();
+
+		s_block_one = armGetCurrentCodePointer();
+		for (int i = 19; i <= 28; i++)
+			armAsm->Mov(armXRegister(i), 0xBADBEEF);
+		armEmitJmp(s_exit_point);
+
+		s_block_poison = armGetCurrentCodePointer();
+		armAsm->Mov(RWRET, POISON_RESULT);
+		armEmitJmp(s_exit_point);
+	});
+
+	s_dispatch_lut[0] = reinterpret_cast<uptr>(s_block_table);
+	PoisonBlockTable(s_block_table, std::size(s_block_table));
+	s_block_table[0x40 >> 2] = reinterpret_cast<uptr>(s_block_one);
+
+	s_dispatch_pc = 0x40;
+	EXPECT_EQ(fn(), 0);
 }
 
 TEST_F(ArmExecutionTest, PatchBranchRetargetsAnUnconditionalBranch)
