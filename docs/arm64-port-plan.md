@@ -220,7 +220,20 @@ Three tiers, as originally planned, with one addition learned from steps 1–2a.
 3. **Differential testing against the interpreter** — the highest-value technique available.
    PCSX2 ships working interpreters for all three CPUs; run identical guest code through both
    and compare register/memory state. Build this during step 2c so every later step benefits.
-4. **Game compatibility runs** — the real bar, and mostly manual. `pcsx2-gsrunner` supports
+4. **BIOS boot** — the cheapest end-to-end check, and the first one that exercises both guest
+   CPUs for real. Put a BIOS image in the PCSX2 `bios/` data directory, set `BIOS` under
+   `[Filenames]` in `PCSX2.ini`, and launch with `-bios`. A healthy run reaches
+   `UpdateVSyncRate: Mode Changed to DVD NTSC` and `Pad: DS2 Config Finished`; the latter is
+   IOP-side driver work, so it does not appear unless the IOP is genuinely executing.
+
+   This is what to run after every recompiler change before trusting it. Keep BIOS images out
+   of the repository — they are copyrighted, and `/ps2-bios-all-bios/` is gitignored for local
+   use.
+
+   Baseline on the reference host (Apple M5, interpreters only, 2026-08-16): boots cleanly, VM
+   subsystems initialised in ~630 ms, no errors beyond a missing `patches.zip` resource.
+
+5. **Game compatibility runs** — the real bar, and mostly manual. `pcsx2-gsrunner` supports
    automated GS regression runs.
 
 **Verify expected encodings against an independent assembler.** Deriving them by hand is
