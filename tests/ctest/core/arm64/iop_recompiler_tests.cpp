@@ -22,15 +22,19 @@
 #include <gtest/gtest.h>
 
 #include <cstring>
+#include <string>
 
 namespace a64 = vixl::aarch64;
 using ArmJitTest::JitBuffer;
 
 namespace
 {
+	// 34 entries, not 32: HI and LO live at indices 32 and 33 of the same array.
+	// Comparing only the first 32 would make every MULT/DIV test vacuous, since
+	// those write nowhere else.
 	struct GprState
 	{
-		u32 r[32];
+		u32 r[34];
 	};
 
 	// The emit callback has to stay captureless.
@@ -62,7 +66,7 @@ namespace
 		s.r[8] = 0x0000FFFFu;
 		s.r[9] = 0xFFFF0000u;
 		s.r[10] = 2;
-		for (u32 i = 11; i < 32; i++)
+		for (u32 i = 11; i < 34; i++)
 			s.r[i] = 0x1000 + i;
 		return s;
 	}
@@ -117,10 +121,12 @@ namespace
 			RunInterpreter(code, in, interp);
 			RunNative(code, in, native);
 
-			for (u32 i = 0; i < 32; i++)
+			for (u32 i = 0; i < 34; i++)
 			{
+				const char* name = (i == 32) ? "HI" : ((i == 33) ? "LO" : "r");
 				EXPECT_EQ(native.r[i], interp.r[i])
-					<< "r" << i << " diverged for instruction 0x" << std::hex << code;
+					<< name << ((i < 32) ? std::to_string(i) : std::string())
+					<< " diverged for instruction 0x" << std::hex << code;
 			}
 		}
 
@@ -151,9 +157,6 @@ namespace
 	// Registers exercised as operands, including r0 in both roles.
 	constexpr u32 OPERANDS[] = {0, 1, 2, 3, 4, 5, 7, 9};
 
-	// Loads and stores call into the IOP memory handlers, so they need the memory
-	// map. Built once for the whole binary; the arithmetic tests above do not need
-	// it and must not pay for it.
 	// Loads and stores call into the IOP memory handlers, so they need the memory
 	// map. It is built once for the whole binary and released again on the way
 	// out: leaving it allocated leaves globals that the emulator normally tears
@@ -287,6 +290,73 @@ TEST_F(IopRecompilerTest, LuiMatchesInterpreter)
 	{
 		ExpectMatchesInterpreter(EncodeImmediate(0x0F, 0, 20, imm), seed);
 		ExpectMatchesInterpreter(EncodeImmediate(0x0F, 0, 0, imm), seed);
+	}
+}
+
+TEST_F(IopRecompilerTest, MultiplyAndHiLoMovesMatchInterpreter)
+{
+	const GprState seed = SeedState();
+
+	// MULT, MULTU.
+	for (u32 funct : {0x18u, 0x19u})
+	{
+		for (u32 rs : OPERANDS)
+		{
+			for (u32 rt : OPERANDS)
+				ExpectMatchesInterpreter(EncodeSpecial(rs, rt, 0, 0, funct), seed);
+		}
+	}
+
+	// MFHI, MFLO, MTHI, MTLO. The seed leaves HI/LO at whatever SeedState left
+	// in r[32]/r[33], which is enough to tell the two apart.
+	for (u32 rd : OPERANDS)
+	{
+		ExpectMatchesInterpreter(EncodeSpecial(0, 0, rd, 0, 0x10), seed); // MFHI
+		ExpectMatchesInterpreter(EncodeSpecial(0, 0, rd, 0, 0x12), seed); // MFLO
+	}
+	for (u32 rs : OPERANDS)
+	{
+		ExpectMatchesInterpreter(EncodeSpecial(rs, 0, 0, 0, 0x11), seed); // MTHI
+		ExpectMatchesInterpreter(EncodeSpecial(rs, 0, 0, 0, 0x13), seed); // MTLO
+	}
+}
+
+TEST_F(IopRecompilerTest, DivisionMatchesInterpreterIncludingEdgeCases)
+{
+	// MIPS defines results for divide-by-zero and for INT_MIN / -1 rather than
+	// trapping, and they are not what AArch64's SDIV produces on its own. Each
+	// case is seeded explicitly rather than hoped for.
+	struct Case
+	{
+		u32 rs_value;
+		u32 rt_value;
+		const char* what;
+	};
+
+	constexpr Case CASES[] = {
+		{100, 7, "positive / positive"},
+		{static_cast<u32>(-100), 7, "negative / positive"},
+		{100, static_cast<u32>(-7), "positive / negative"},
+		{static_cast<u32>(-100), static_cast<u32>(-7), "negative / negative"},
+		{0, 5, "zero numerator"},
+		{5, 0, "divide by zero, positive"},
+		{static_cast<u32>(-5), 0, "divide by zero, negative"},
+		{0, 0, "zero divided by zero"},
+		{0x80000000u, 0xFFFFFFFFu, "INT_MIN / -1"},
+		{0x80000000u, 1, "INT_MIN / 1"},
+		{0x7FFFFFFFu, 0xFFFFFFFFu, "INT_MAX / -1"},
+		{0xFFFFFFFFu, 0xFFFFFFFFu, "-1 / -1"},
+	};
+
+	for (const Case& c : CASES)
+	{
+		GprState seed = SeedState();
+		seed.r[11] = c.rs_value;
+		seed.r[12] = c.rt_value;
+
+		SCOPED_TRACE(c.what);
+		ExpectMatchesInterpreter(EncodeSpecial(11, 12, 0, 0, 0x1A), seed); // DIV
+		ExpectMatchesInterpreter(EncodeSpecial(11, 12, 0, 0, 0x1B), seed); // DIVU
 	}
 }
 

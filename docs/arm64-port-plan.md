@@ -111,7 +111,7 @@ because a 15,000-line PR does not get reviewed.
 | 2a | Platform capability gate (per-CPU `Is*RecompilerAvailable`) | **done** | — |
 | 2b | Non-fatal JIT memory allocation | **blocked** — see §4.1 | 2a, SW renderer + VIF fallbacks |
 | 2c | Shared codegen infrastructure: block cache, branch patching, dispatch, entry/exit | **done** | 1 |
-| 3 | IOP recompiler (`iR3000A`) — first end-to-end proof that recompiled code runs | **in progress** — boots the BIOS; 29 of ~60 opcodes native, see §3.1 | 2c |
+| 3 | IOP recompiler (`iR3000A`) — first end-to-end proof that recompiled code runs | **in progress** — boots the BIOS; 37 of ~60 opcodes native, see §3.1 | 2c |
 | 4 | vtlb slow-path emitters (`vtlb_DynGenRead`/`Write`, dispatchers) | planned | 2c |
 | 5 | EE recompiler core: branches, load/store, mult/div | planned | 4 |
 | 6 | Fastmem + `vtlb_DynBackpatchLoadStore` | planned | 5 |
@@ -140,7 +140,8 @@ handler. This table is the fine-grained progress tracker for step 3.
 | Upper immediate | LUI | — |
 | Loads | LB, LBU, LH, LHU, LW | LWL, LWR |
 | Stores | SB, SH, SW | SWL, SWR |
-| Mul/div | — | MULT, MULTU, DIV, DIVU, MFHI, MFLO, MTHI, MTLO |
+| Mul/div | MULT, MULTU, DIV, DIVU | — |
+| HI/LO moves | MFHI, MFLO, MTHI, MTLO | — |
 | Branches and jumps | — | all *(need delay-slot handling)* |
 | Coprocessor | — | all |
 
@@ -154,6 +155,11 @@ Two rules govern what may be claimed natively, and both are asserted by
   would additionally have to run the delay slot itself the way `doBranch()` does.
 
 Every native opcode is covered by a differential test against the interpreter — see §5.
+
+**Compare all 34 registers, not 32.** HI and LO sit at indices 32 and 33 of the same array. A
+comparison that stops at 32 makes every MULT and DIV test vacuous, and it hid a real bug:
+`RWRET` and `RWARG1` are both `w0`, so materialising -1 into `RWRET` on DIV's divide-by-zero
+path overwrote `rs` before it was stored to HI.
 
 ---
 

@@ -108,6 +108,11 @@ static bool IsBlockEnd(u32 code)
 	}
 }
 
+// HI and LO live in the same array as the GPRs, at indices 32 and 33, so the
+// same base register addresses all of them.
+static constexpr u32 GPR_HI = 32;
+static constexpr u32 GPR_LO = 33;
+
 // r0 is hardwired to zero on MIPS: reads yield zero and writes are discarded.
 static void recEmitLoadGPR(const a64::Register& dst, const a64::Register& base, u32 reg)
 {
@@ -224,6 +229,125 @@ bool iopRecEmitNativeOp(u32 code)
 					}
 
 					recEmitStoreGPR(lhs, base, rd);
+					return true;
+				}
+
+				case 0x10: // MFHI
+				case 0x12: // MFLO
+				{
+					if (rd == 0)
+						return true;
+
+					armMoveAddressToReg(base, psxRegs.GPR.r);
+					recEmitLoadGPR(lhs, base, (funct == 0x10) ? GPR_HI : GPR_LO);
+					recEmitStoreGPR(lhs, base, rd);
+					return true;
+				}
+
+				case 0x11: // MTHI
+				case 0x13: // MTLO
+				{
+					armMoveAddressToReg(base, psxRegs.GPR.r);
+					recEmitLoadGPR(lhs, base, rs);
+					recEmitStoreGPR(lhs, base, (funct == 0x11) ? GPR_HI : GPR_LO);
+					return true;
+				}
+
+				case 0x18: // MULT
+				case 0x19: // MULTU
+				{
+					armMoveAddressToReg(base, psxRegs.GPR.r);
+					recEmitLoadGPR(lhs, base, rs);
+					recEmitLoadGPR(rhs, base, rt);
+
+					// One 32x32->64 multiply produces both halves.
+					if (funct == 0x18)
+						armAsm->Smull(RXARG4, lhs, rhs);
+					else
+						armAsm->Umull(RXARG4, lhs, rhs);
+
+					recEmitStoreGPR(RWARG4, base, GPR_LO);
+					armAsm->Lsr(RXARG4, RXARG4, 32);
+					recEmitStoreGPR(RWARG4, base, GPR_HI);
+					return true;
+				}
+
+				case 0x1A: // DIV
+				{
+					armMoveAddressToReg(base, psxRegs.GPR.r);
+					recEmitLoadGPR(lhs, base, rs);
+					recEmitLoadGPR(rhs, base, rt);
+
+					a64::Label divide_by_zero;
+					a64::Label overflow;
+					a64::Label normal;
+					a64::Label done;
+
+					armAsm->Cbz(rhs, &divide_by_zero);
+
+					// INT_MIN / -1 is the other case MIPS defines explicitly.
+					// AArch64 SDIV returns INT_MIN rather than trapping, but the
+					// remainder would not match, so it is handled separately.
+					armAsm->Mov(RWARG4, 0x80000000u);
+					armAsm->Cmp(lhs, RWARG4);
+					armAsm->B(&normal, a64::ne);
+					armAsm->Cmn(rhs, 1); // Z is set when rt == -1
+					armAsm->B(&overflow, a64::eq);
+
+					armAsm->bind(&normal);
+					armAsm->Sdiv(RWARG4, lhs, rhs);
+					recEmitStoreGPR(RWARG4, base, GPR_LO);
+					armAsm->Msub(RWARG4, RWARG4, rhs, lhs); // rs - (rs / rt) * rt
+					recEmitStoreGPR(RWARG4, base, GPR_HI);
+					armAsm->B(&done);
+
+					armAsm->bind(&divide_by_zero);
+					// lo = (rs < 0) ? 1 : -1, hi = rs.
+					//
+					// The -1 goes in `rhs`, which is free here because rt is zero on
+					// this path. It must not go in RWRET: that is w0, the same
+					// register as RWARG1, so it would overwrite rs before HI is
+					// stored.
+					armAsm->Cmp(lhs, 0);
+					armAsm->Mov(RWARG4, 1);
+					armAsm->Mov(rhs, 0xFFFFFFFFu);
+					armAsm->Csel(RWARG4, RWARG4, rhs, a64::lt);
+					recEmitStoreGPR(RWARG4, base, GPR_LO);
+					recEmitStoreGPR(lhs, base, GPR_HI);
+					armAsm->B(&done);
+
+					armAsm->bind(&overflow);
+					armAsm->Mov(RWARG4, 0x80000000u);
+					recEmitStoreGPR(RWARG4, base, GPR_LO);
+					recEmitStoreGPR(a64::wzr, base, GPR_HI);
+
+					armAsm->bind(&done);
+					return true;
+				}
+
+				case 0x1B: // DIVU
+				{
+					armMoveAddressToReg(base, psxRegs.GPR.r);
+					recEmitLoadGPR(lhs, base, rs);
+					recEmitLoadGPR(rhs, base, rt);
+
+					a64::Label divide_by_zero;
+					a64::Label done;
+
+					armAsm->Cbz(rhs, &divide_by_zero);
+
+					armAsm->Udiv(RWARG4, lhs, rhs);
+					recEmitStoreGPR(RWARG4, base, GPR_LO);
+					armAsm->Msub(RWARG4, RWARG4, rhs, lhs);
+					recEmitStoreGPR(RWARG4, base, GPR_HI);
+					armAsm->B(&done);
+
+					armAsm->bind(&divide_by_zero);
+					armAsm->Mov(RWARG4, 0xFFFFFFFFu);
+					recEmitStoreGPR(RWARG4, base, GPR_LO);
+					recEmitStoreGPR(lhs, base, GPR_HI);
+
+					armAsm->bind(&done);
 					return true;
 				}
 
