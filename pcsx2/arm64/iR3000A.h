@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include "arm64/AsmHelpers.h"
+
 #include "common/Pcsx2Defs.h"
 
 /// Emits a native ARM64 implementation of `code` into the block currently being
@@ -14,6 +16,12 @@
 /// handled here -- ADD/ADDI/SUB are excluded because they trap on overflow, and
 /// loads and stores because they go through the IOP memory handlers.
 ///
+/// `regs` must hold the address of psxRegs, and must be callee-saved: the
+/// generated code keeps it live across calls into the memory handlers. Compiled
+/// blocks set it up once in their prologue, which is what lets the GPRs, pc and
+/// cycle counter all be reached by immediate offset instead of being
+/// re-materialised for every access.
+///
 /// Exposed for the differential tests, which drive it directly rather than
 /// through a compiled block.
-bool iopRecEmitNativeOp(u32 code);
+bool iopRecEmitNativeOp(u32 code, const vixl::aarch64::Register& regs);

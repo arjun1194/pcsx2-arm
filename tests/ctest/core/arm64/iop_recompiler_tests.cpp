@@ -40,6 +40,27 @@ namespace
 	// The emit callback has to stay captureless.
 	u32 s_test_code;
 
+	// The same register a compiled block uses, so the tests exercise the real
+	// calling convention rather than an easier one.
+	const a64::Register& TEST_REGS_BASE = a64::x19;
+
+	// Mirrors a compiled block's prologue. Native loads and stores call into the
+	// memory handlers, which clobbers LR, and the base register has to be both
+	// saved and set up because the emitter now expects it live.
+	void EmitTestPrologue()
+	{
+		armAsm->Stp(a64::x29, a64::lr, a64::MemOperand(a64::sp, -32, a64::PreIndex));
+		armAsm->Str(TEST_REGS_BASE, a64::MemOperand(a64::sp, 16));
+		armMoveAddressToReg(TEST_REGS_BASE, &psxRegs);
+	}
+
+	void EmitTestEpilogue()
+	{
+		armAsm->Ldr(TEST_REGS_BASE, a64::MemOperand(a64::sp, 16));
+		armAsm->Ldp(a64::x29, a64::lr, a64::MemOperand(a64::sp, 32, a64::PostIndex));
+		armAsm->Ret();
+	}
+
 	constexpr u32 EncodeSpecial(u32 rs, u32 rt, u32 rd, u32 shamt, u32 funct)
 	{
 		return (rs << 21) | (rt << 16) | (rd << 11) | (shamt << 6) | funct;
@@ -96,14 +117,10 @@ namespace
 		void RunNative(u32 code, const GprState& in, GprState& out)
 		{
 			s_test_code = code;
-			// Native loads and stores call into the IOP memory handlers, which
-			// clobbers LR. Compiled blocks save it in their prologue; this wrapper
-			// has to do the same or the return goes to a clobbered address.
 			const auto fn = ArmJitTest::Generate<void (*)()>(m_buffer, []() {
-				armAsm->Stp(a64::x29, a64::lr, a64::MemOperand(a64::sp, -16, a64::PreIndex));
-				iopRecEmitNativeOp(s_test_code);
-				armAsm->Ldp(a64::x29, a64::lr, a64::MemOperand(a64::sp, 16, a64::PostIndex));
-				armAsm->Ret();
+				EmitTestPrologue();
+				iopRecEmitNativeOp(s_test_code, TEST_REGS_BASE);
+				EmitTestEpilogue();
 			});
 
 			std::memcpy(psxRegs.GPR.r, in.r, sizeof(in.r));
@@ -138,10 +155,9 @@ namespace
 			bool supported = false;
 			s_supported_out = &supported;
 			ArmJitTest::Generate<void (*)()>(m_buffer, []() {
-				armAsm->Stp(a64::x29, a64::lr, a64::MemOperand(a64::sp, -16, a64::PreIndex));
-				*s_supported_out = iopRecEmitNativeOp(s_test_code);
-				armAsm->Ldp(a64::x29, a64::lr, a64::MemOperand(a64::sp, 16, a64::PostIndex));
-				armAsm->Ret();
+				EmitTestPrologue();
+				*s_supported_out = iopRecEmitNativeOp(s_test_code, TEST_REGS_BASE);
+				EmitTestEpilogue();
 			});
 			return supported;
 		}

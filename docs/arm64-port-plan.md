@@ -156,6 +156,12 @@ Two rules govern what may be claimed natively, and both are asserted by
 
 Every native opcode is covered by a differential test against the interpreter — see §5.
 
+**The 64-bit cycle counter must be updated 64 bits wide.** `psxRegs.cycle` is a `u64`. An
+earlier version of the recompiler incremented it with a 32-bit load/add/store, so only the low
+word advanced. At the IOP's clock that wraps in roughly two minutes, after which the counter
+runs backwards and the EE/IOP cycle accounting goes haywire. Boot tests are far too short to
+reach it.
+
 **Compare all 34 registers, not 32.** HI and LO sit at indices 32 and 33 of the same array. A
 comparison that stops at 32 makes every MULT and DIV test vacuous, and it hid a real bug:
 `RWRET` and `RWARG1` are both `w0`, so materialising -1 into `RWRET` on DIV's divide-by-zero

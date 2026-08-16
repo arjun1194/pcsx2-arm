@@ -30,6 +30,7 @@
 #include "common/HeapArray.h"
 #include "common/HostSys.h"
 
+#include <cstddef>
 #include <cstring>
 
 namespace a64 = vixl::aarch64;
@@ -113,6 +114,12 @@ static bool IsBlockEnd(u32 code)
 static constexpr u32 GPR_HI = 32;
 static constexpr u32 GPR_LO = 33;
 
+// Holds &psxRegs for the whole block. GPR is at offset 0 and pc/cycle are a few
+// hundred bytes in, all well within an immediate offset, so one register reaches
+// everything the compiled code touches. It is callee-saved because generated
+// code keeps it live across calls into the interpreter and memory handlers.
+static const a64::Register& REGS_BASE = a64::x19;
+
 // r0 is hardwired to zero on MIPS: reads yield zero and writes are discarded.
 static void recEmitLoadGPR(const a64::Register& dst, const a64::Register& base, u32 reg)
 {
@@ -128,7 +135,7 @@ static void recEmitStoreGPR(const a64::Register& src, const a64::Register& base,
 		armAsm->Str(src, a64::MemOperand(base, reg * sizeof(u32)));
 }
 
-bool iopRecEmitNativeOp(u32 code)
+bool iopRecEmitNativeOp(u32 code, const a64::Register& regs)
 {
 	const u32 op = code >> 26;
 	const u32 rs = (code >> 21) & 0x1F;
@@ -139,7 +146,7 @@ bool iopRecEmitNativeOp(u32 code)
 	const u32 imm = code & 0xFFFF;
 	const s32 simm = static_cast<s16>(imm);
 
-	const a64::Register& base = RXARG3;
+	const a64::Register& base = regs;
 	const a64::Register& lhs = RWARG1;
 	const a64::Register& rhs = RWARG2;
 
@@ -156,7 +163,6 @@ bool iopRecEmitNativeOp(u32 code)
 					if (rd == 0)
 						return true; // NOP, and every shift of r0 is one too.
 
-					armMoveAddressToReg(base, psxRegs.GPR.r);
 					recEmitLoadGPR(lhs, base, rt);
 					if (funct == 0x00)
 						armAsm->Lsl(lhs, lhs, shamt);
@@ -175,7 +181,6 @@ bool iopRecEmitNativeOp(u32 code)
 					if (rd == 0)
 						return true;
 
-					armMoveAddressToReg(base, psxRegs.GPR.r);
 					recEmitLoadGPR(lhs, base, rt);
 					recEmitLoadGPR(rhs, base, rs);
 					// AArch64 variable shifts already take the amount modulo 32
@@ -202,7 +207,6 @@ bool iopRecEmitNativeOp(u32 code)
 					if (rd == 0)
 						return true;
 
-					armMoveAddressToReg(base, psxRegs.GPR.r);
 					recEmitLoadGPR(lhs, base, rs);
 					recEmitLoadGPR(rhs, base, rt);
 
@@ -238,7 +242,6 @@ bool iopRecEmitNativeOp(u32 code)
 					if (rd == 0)
 						return true;
 
-					armMoveAddressToReg(base, psxRegs.GPR.r);
 					recEmitLoadGPR(lhs, base, (funct == 0x10) ? GPR_HI : GPR_LO);
 					recEmitStoreGPR(lhs, base, rd);
 					return true;
@@ -247,7 +250,6 @@ bool iopRecEmitNativeOp(u32 code)
 				case 0x11: // MTHI
 				case 0x13: // MTLO
 				{
-					armMoveAddressToReg(base, psxRegs.GPR.r);
 					recEmitLoadGPR(lhs, base, rs);
 					recEmitStoreGPR(lhs, base, (funct == 0x11) ? GPR_HI : GPR_LO);
 					return true;
@@ -256,7 +258,6 @@ bool iopRecEmitNativeOp(u32 code)
 				case 0x18: // MULT
 				case 0x19: // MULTU
 				{
-					armMoveAddressToReg(base, psxRegs.GPR.r);
 					recEmitLoadGPR(lhs, base, rs);
 					recEmitLoadGPR(rhs, base, rt);
 
@@ -274,7 +275,6 @@ bool iopRecEmitNativeOp(u32 code)
 
 				case 0x1A: // DIV
 				{
-					armMoveAddressToReg(base, psxRegs.GPR.r);
 					recEmitLoadGPR(lhs, base, rs);
 					recEmitLoadGPR(rhs, base, rt);
 
@@ -327,7 +327,6 @@ bool iopRecEmitNativeOp(u32 code)
 
 				case 0x1B: // DIVU
 				{
-					armMoveAddressToReg(base, psxRegs.GPR.r);
 					recEmitLoadGPR(lhs, base, rs);
 					recEmitLoadGPR(rhs, base, rt);
 
@@ -367,7 +366,6 @@ bool iopRecEmitNativeOp(u32 code)
 			if (rt == 0)
 				return true;
 
-			armMoveAddressToReg(base, psxRegs.GPR.r);
 			recEmitLoadGPR(lhs, base, rs);
 
 			switch (op)
@@ -403,7 +401,6 @@ bool iopRecEmitNativeOp(u32 code)
 			if (rt == 0)
 				return true;
 
-			armMoveAddressToReg(base, psxRegs.GPR.r);
 			armAsm->Mov(lhs, imm << 16);
 			recEmitStoreGPR(lhs, base, rt);
 			return true;
@@ -417,7 +414,6 @@ bool iopRecEmitNativeOp(u32 code)
 		{
 			// The read happens even when rt is r0: IOP reads can land on hardware
 			// registers with side effects, and the interpreter issues them too.
-			armMoveAddressToReg(base, psxRegs.GPR.r);
 			recEmitLoadGPR(RWARG1, base, rs);
 			armAsm->Add(RWARG1, RWARG1, simm);
 
@@ -446,8 +442,6 @@ bool iopRecEmitNativeOp(u32 code)
 				default: break; // LW is already a full word.
 			}
 
-			// The call clobbered the base register.
-			armMoveAddressToReg(base, psxRegs.GPR.r);
 			recEmitStoreGPR(RWRET, base, rt);
 			return true;
 		}
@@ -460,23 +454,20 @@ bool iopRecEmitNativeOp(u32 code)
 			// All four read the aligned word containing the address and merge it
 			// with the register by a shift derived from the low address bits.
 			//
-			// The read clobbers every caller-saved register, so the address and
-			// shift are recomputed afterwards from rs rather than kept live. That
-			// costs a few instructions and avoids having to preserve anything
-			// across the call.
+			// The read clobbers every caller-saved register, so the shift is
+			// recomputed from rs afterwards. `regs` itself is callee-saved and
+			// survives the call.
 			const a64::Register& shift = RWARG2;
 			const a64::Register& mask = RWARG4;
 			const a64::Register& value = a64::w4;
 			const a64::Register& inv_shift = a64::w5;
 
-			armMoveAddressToReg(base, psxRegs.GPR.r);
 			recEmitLoadGPR(RWARG1, base, rs);
 			armAsm->Add(RWARG1, RWARG1, simm);
 			armAsm->And(RWARG1, RWARG1, ~3);
 			armEmitCall(reinterpret_cast<const void*>(&iopMemRead32));
 			// RWRET now holds the aligned word.
 
-			armMoveAddressToReg(base, psxRegs.GPR.r);
 			recEmitLoadGPR(shift, base, rs);
 			armAsm->Add(shift, shift, simm);
 			armAsm->And(shift, shift, 3);
@@ -547,7 +538,6 @@ bool iopRecEmitNativeOp(u32 code)
 		case 0x29: // SH
 		case 0x2B: // SW
 		{
-			armMoveAddressToReg(base, psxRegs.GPR.r);
 			recEmitLoadGPR(RWARG1, base, rs);
 			recEmitLoadGPR(RWARG2, base, rt);
 			armAsm->Add(RWARG1, RWARG1, simm);
@@ -596,24 +586,21 @@ static void recEmitInstruction(u32 pc, u32 code)
 	// doBranch() executes the delay slot itself, so a branch handler leaves pc at
 	// its final target.
 	armAsm->Mov(RWARG1, pc + 4);
-	armMoveAddressToReg(RXARG2, &psxRegs.pc);
-	armAsm->Str(RWARG1, a64::MemOperand(RXARG2));
+	armAsm->Str(RWARG1, a64::MemOperand(REGS_BASE, offsetof(psxRegisters, pc)));
 
-	// psxRegs.cycle++
-	armMoveAddressToReg(RXARG2, &psxRegs.cycle);
-	armAsm->Ldr(RWARG1, a64::MemOperand(RXARG2));
-	armAsm->Add(RWARG1, RWARG1, 1);
-	armAsm->Str(RWARG1, a64::MemOperand(RXARG2));
+	// psxRegs.cycle++ -- 64-bit, so the whole counter has to be updated.
+	armAsm->Ldr(RXARG2, a64::MemOperand(REGS_BASE, offsetof(psxRegisters, cycle)));
+	armAsm->Add(RXARG2, RXARG2, 1);
+	armAsm->Str(RXARG2, a64::MemOperand(REGS_BASE, offsetof(psxRegisters, cycle)));
 
 	// Instructions with a native implementation never read psxRegs.code, so the
 	// store and the call both disappear for them.
-	if (iopRecEmitNativeOp(code))
+	if (iopRecEmitNativeOp(code, REGS_BASE))
 		return;
 
 	// psxRegs.code = code
 	armAsm->Mov(RWARG1, code);
-	armMoveAddressToReg(RXARG2, &psxRegs.code);
-	armAsm->Str(RWARG1, a64::MemOperand(RXARG2));
+	armAsm->Str(RWARG1, a64::MemOperand(REGS_BASE, offsetof(psxRegisters, code)));
 
 	// psxBSC[op]()
 	//
@@ -631,9 +618,12 @@ static u8* recRecompileBlock(u32 startpc)
 	armSetAsmPtr(recPtr, static_cast<size_t>(recPtrEnd - recPtr), nullptr);
 	u8* const entry = armStartBlock();
 
-	// Blocks are ordinary AAPCS64 functions that call out to handlers, so only
-	// FP and LR need saving; no callee-saved register is touched.
-	armAsm->Stp(a64::x29, a64::lr, a64::MemOperand(a64::sp, -16, a64::PreIndex));
+	// Blocks are ordinary AAPCS64 functions that call out to handlers, so FP and
+	// LR are saved, plus REGS_BASE because the block claims it for its own use.
+	// 32 bytes keeps the stack 16-byte aligned.
+	armAsm->Stp(a64::x29, a64::lr, a64::MemOperand(a64::sp, -32, a64::PreIndex));
+	armAsm->Str(REGS_BASE, a64::MemOperand(a64::sp, 16));
+	armMoveAddressToReg(REGS_BASE, &psxRegs);
 
 	u32 pc = startpc;
 	bool ended_on_branch = false;
@@ -661,7 +651,8 @@ static u8* recRecompileBlock(u32 startpc)
 	armMoveAddressToReg(RXARG2, &s_block_ended_on_branch);
 	armAsm->Str(RWARG1, a64::MemOperand(RXARG2));
 
-	armAsm->Ldp(a64::x29, a64::lr, a64::MemOperand(a64::sp, 16, a64::PostIndex));
+	armAsm->Ldr(REGS_BASE, a64::MemOperand(a64::sp, 16));
+	armAsm->Ldp(a64::x29, a64::lr, a64::MemOperand(a64::sp, 32, a64::PostIndex));
 	armAsm->Ret();
 
 	recPtr = armEndBlock();
