@@ -1,0 +1,212 @@
+# ARM64 Recompiler Port — Staging Plan
+
+**Status:** in progress. Steps 1 and 2a are landed; the rest is planned work.
+
+This document exists because the dependency order in the original port plan does not hold up
+against the code. It records what the mismatch is, the evidence for it, and the corrected
+sequence being followed instead. It is a working document — update it when the plan changes.
+
+**Framing:** this is an **ARM64** port, not an Apple Silicon one. The same backend serves
+Android, Windows on ARM, iOS/iPadOS, and ARM64 Linux. Apple Silicon is the reference host used
+for development, nothing more. Keep platform-specific assumptions out of `pcsx2/arm64/` and
+behind the abstractions described in "Platform boundary" below.
+
+---
+
+## 1. The problem with the original ordering
+
+The original plan sequenced the work as:
+
+> 3. **vtlb / fastmem + backpatching** — implement `vtlb_DynBackpatchLoadStore`. Both CPU
+>    recompilers need working loads and stores, so this gates everything downstream.
+> 4. **IOP recompiler (`iR3000A`)** — smallest, self-contained CPU.
+> 5. **EE recompiler (`iR5900`)** — the main event.
+
+Three things are wrong with putting fastmem backpatching at step 3.
+
+### 1.1 The IOP recompiler does not use vtlb code generation
+
+The claim that "both CPU recompilers need working loads and stores" from vtlb is not true of the
+IOP. `iR3000Atables.cpp` implements its memory accesses as ordinary calls:
+
+```cpp
+xFastCall((void*)iopMemRead32);
+```
+
+There are no references to `vtlb_DynGenRead`/`vtlb_DynGenWrite` anywhere in `iR3000A.cpp` or
+`iR3000Atables.cpp`. The IOP recompiler therefore does not depend on step 3 at all, and can be
+built immediately after the shared code generation infrastructure.
+
+### 1.2 Fastmem is EE-only, so nothing can reach the backpatcher
+
+`CHECK_FASTMEM` is defined as `EnableEE && EnableFastmem`. Fastmem is an EE feature. Until an
+ARM64 EE recompiler exists and emits fastmem accesses, `vtlb_DynBackpatchLoadStore` has no
+reachable caller — its only call site is the fault handler `vtlb_BackpatchLoadStore` in
+`pcsx2/vtlb.cpp`, which is reached only from a fault against a fastmem mapping.
+
+### 1.3 The backpatcher's contract is defined by the emitter it patches
+
+This is the decisive point. Backpatching rewrites the faulting load/store *in place*:
+
+- `code_size` is the number of bytes to overwrite at the faulting site.
+- `gpr_bitmask` / `fpr_bitmask` describe which registers are live, which comes from the
+  recompiler's register allocator.
+- `address_register` / `data_register` are allocator-assigned register numbers.
+
+All of that is dictated by how the EE recompiler emits the access. Writing the ARM64 backpatcher
+before the ARM64 EE emitter exists means inventing a contract and then rewriting it once the
+emitter lands. That is the most expensive kind of speculative work: intricate, unreviewable
+(no caller to read it against), and untestable end to end.
+
+### 1.4 What step 3 asked for that *is* already done
+
+The plan also asked for an audit of 4KB host-page-size assumptions in vtlb/fastmem. That work
+already exists upstream: `vtlb_MismatchedHostPageSize()`, `vtlb_IsHostAligned()`,
+`vtlb_HostPage()`, `vtlb_HostAlignOffset()` and `vtlb_IsHostCoalesced()` in `pcsx2/vtlb.cpp`
+handle a host page larger than the guest page, coalescing the four 4KB guest pages that share a
+16KB host page.
+
+Worth flagging for later: that path has most likely **never executed**, because the only
+platform with fastmem today is x86, where host and guest page sizes both being 4KB makes
+`vtlb_MismatchedHostPageSize()` false. It is written but unexercised, and Apple Silicon /
+newer Android will be the first hosts to run it. Treat it as unproven code, and cover it when
+fastmem is enabled in step 6.
+
+---
+
+## 2. Corrected dependency graph
+
+What actually depends on what:
+
+```
+codegen infrastructure  (register allocation, block cache, dispatcher, thunks)
+        |
+        +--> IOP recompiler          (memory via direct iopMemRead/Write calls)
+        |
+        +--> vtlb slow-path emitters
+                    |
+                    +--> EE recompiler core   (loads/stores via the slow path)
+                                |
+                                +--> fastmem + backpatching   <-- contract defined here
+                                |
+                                +--> EE MMI / EE FPU
+                                |
+                                +--> microVU (VU0/VU1)
+```
+
+The single change that matters: **fastmem backpatching moves from before the CPUs to after the
+EE core**, because the EE core is what defines its contract.
+
+---
+
+## 3. Revised staging
+
+Each step lands as its own PR with tests green. Steps are smaller than the original plan's,
+because a 15,000-line PR does not get reviewed.
+
+| # | Step | Status | Depends on |
+|---|---|---|---|
+| 1 | ARM64 codegen test harness | **done** | — |
+| 2a | Platform capability gate (`AreRecompilersAvailable`) | **done** | — |
+| 2b | Non-fatal JIT memory allocation | planned | 2a |
+| 2c | Shared codegen infrastructure: register allocation, block cache, dispatcher, thunk/trampoline emission | planned | 1 |
+| 3 | IOP recompiler (`iR3000A`) — first end-to-end proof that recompiled code runs | planned | 2c |
+| 4 | vtlb slow-path emitters (`vtlb_DynGenRead`/`Write`, dispatchers) | planned | 2c |
+| 5 | EE recompiler core: branches, load/store, mult/div | planned | 4 |
+| 6 | Fastmem + `vtlb_DynBackpatchLoadStore` | planned | 5 |
+| 7 | EE MMI (SSE → NEON) | planned | 5 |
+| 8 | EE FPU / FPUd (non-IEEE behaviour) | planned | 5 |
+| 9 | microVU (VU0/VU1) | planned | 5, 7, 8 |
+| 10 | Savestate compatibility — replace the `vuJITFreeze` hack | planned | 9 |
+| 11 | Reword the `CMakeLists.txt` ARM64 warning | planned | 3–9 |
+
+Step 11 is deliberately last. The warning is load-bearing user communication, not decoration.
+
+---
+
+## 4. Platform boundary
+
+Most of what the original plan listed as "platform abstraction to be written" already exists in
+`common/HostSys.h` and should be used rather than duplicated:
+
+| Concern | Existing facility |
+|---|---|
+| Memory protection | `HostSys::MemProtect` |
+| W^X toggling | `HostSys::BeginCodeWrite` / `EndCodeWrite` (Apple ARM64: `pthread_jit_write_protect_np`) |
+| I-cache invalidation | `HostSys::FlushInstructionCache` (no-op on x86, real on ARM64) |
+| Host page size | `HostSys::GetRuntimePageSize`, plus the `__pagesize` / `__pageshift` constants |
+| Fault handling | `PageFaultHandler::Install` |
+| JIT-capable mappings | `SharedMemoryMappingArea::Create(size, jit)` — uses `MAP_JIT` on Apple |
+
+What was genuinely missing is the **capability query**, added in step 2a as
+`AreRecompilersAvailable()` in `pcsx2/Config.h`.
+
+### Note on probing for JIT support
+
+Do **not** probe JIT availability by generating a function and calling it. On the platforms that
+matter here — iOS without the `dynamic-codesigning` entitlement, hardened Linux — the failure
+mode is a signal that cannot be caught portably, so the probe crashes instead of returning
+false. The observable signal is `MAP_JIT` failing at *allocation* time, which is what step 2b
+uses.
+
+---
+
+## 5. Testing
+
+Three tiers, as originally planned, with one addition learned from steps 1–2a.
+
+1. **Encoding tests** — assemble via PCSX2's own ARM64 helpers, assert on the emitted
+   instruction words. See `tests/ctest/core/arm64/`. Host-OS independent: the harness drives
+   `MacroAssembler` directly rather than going through `armStartBlock()`/`armEndBlock()`, so it
+   does not need JIT memory and runs anywhere.
+2. **Differential testing against the interpreter** — the highest-value technique available.
+   PCSX2 ships working interpreters for all three CPUs; run identical guest code through both
+   and compare register/memory state. Build this during step 2c so every later step benefits.
+3. **Game compatibility runs** — the real bar, and mostly manual. `pcsx2-gsrunner` supports
+   automated GS regression runs.
+
+**Verify expected encodings against an independent assembler.** Deriving them by hand is
+error-prone; during step 1 a hand-derived CBNZ maximum-range value (`35ffffe0`) turned out to
+decode as a *backward* branch of −4, and the correct value was `357fffe0`. Round-tripping
+through `clang -c` plus `llvm-objdump` catches this immediately.
+
+**Untested infrastructure rots.** Step 1 added the first tests to touch
+`pcsx2/arm64/AsmHelpers.cpp` and immediately found two real defects in `ArmConstantPool` (see
+below). Assume anything in the ARM64 tree without a test is wrong until covered.
+
+---
+
+## 6. Defects found so far
+
+Recorded because each one argues for covering ARM64 infrastructure before building on it.
+
+| Where | Defect | Fixed in |
+|---|---|---|
+| `ArmConstantPool::GetLiteral` | Deduplication never worked — the lookup map was read but never inserted into, so every request allocated a fresh slot | step 1 |
+| `ArmConstantPool::GetLiteral` | Capacity check tested for 8 free bytes but wrote 16, at an offset aligned *up* past `m_used` — a buffer overrun on a near-full pool | step 1 |
+| `CHECK_EEREC` on ARM64 | Reported the EE recompiler as enabled while the interpreter ran, which skipped EE cache emulation in vtlb and left fastmem mappings installed against an unimplemented backpatch handler | step 2a |
+| `VMManager::LogCPUCapabilities` | The ARM64 NEON check sat inside an `ARCH_X86` block, so ARM64 builds logged no CPU extensions at all | step 2a |
+
+Two known issues left deliberately unfixed:
+
+- `armMoveAddressToReg` in `pcsx2/arm64/AsmHelpers.cpp` has an unreachable branch: `page_offset`
+  is masked to `0xFFF` and `Assembler::IsImmAddSub` is `IsUint12(imm) || …`, so the preceding
+  ADRP+ADD branch always wins and the `IsImmLogical` path is dead. Harmless; removing it changes
+  no behaviour and only adds review surface.
+- `Pcsx2Config::CpuOptions::ApplySanityCheck()` is never called from anywhere in the tree.
+
+---
+
+## 7. Build notes
+
+The reference host is Apple Silicon. See the upstream build instructions for the general
+process; the notes here are the ones that cost time.
+
+- `enable_testing()` is scoped to `tests/ctest`, so `ctest` run from `build/` reports
+  "No tests were found". Run it from `build/tests/ctest`, or use `make unittests`.
+- macOS ships an ancient BSD `patch` that reverse-applies the Qt patch and exits 0. Shim GNU
+  `patch` (`brew install gpatch`) onto `PATH` before running the dependency script.
+- Xcode no longer bundles the Metal shader compiler by default:
+  `xcodebuild -downloadComponent MetalToolchain`.
+- The build leaves bundled dylibs unsigned. Sign nested libraries first, then the bundle with
+  `pcsx2/Resources/PCSX2.entitlements` (which carries `allow-jit`).
