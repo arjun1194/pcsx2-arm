@@ -285,6 +285,79 @@ bool iopRecEmitNativeOp(u32 code)
 			return true;
 		}
 
+		case 0x20: // LB
+		case 0x21: // LH
+		case 0x23: // LW
+		case 0x24: // LBU
+		case 0x25: // LHU
+		{
+			// The read happens even when rt is r0: IOP reads can land on hardware
+			// registers with side effects, and the interpreter issues them too.
+			armMoveAddressToReg(base, psxRegs.GPR.r);
+			recEmitLoadGPR(RWARG1, base, rs);
+			armAsm->Add(RWARG1, RWARG1, simm);
+
+			const void* fn;
+			switch (op)
+			{
+				case 0x20:
+				case 0x24: fn = reinterpret_cast<const void*>(&iopMemRead8); break;
+				case 0x21:
+				case 0x25: fn = reinterpret_cast<const void*>(&iopMemRead16); break;
+				default: fn = reinterpret_cast<const void*>(&iopMemRead32); break;
+			}
+			armEmitCall(fn);
+
+			if (rt == 0)
+				return true;
+
+			// AAPCS64 leaves the upper bits of a narrow return value unspecified,
+			// so the width has to be re-established here rather than assumed.
+			switch (op)
+			{
+				case 0x20: armAsm->Sxtb(RWRET, RWRET); break;
+				case 0x21: armAsm->Sxth(RWRET, RWRET); break;
+				case 0x24: armAsm->Uxtb(RWRET, RWRET); break;
+				case 0x25: armAsm->Uxth(RWRET, RWRET); break;
+				default: break; // LW is already a full word.
+			}
+
+			// The call clobbered the base register.
+			armMoveAddressToReg(base, psxRegs.GPR.r);
+			recEmitStoreGPR(RWRET, base, rt);
+			return true;
+		}
+
+		case 0x28: // SB
+		case 0x29: // SH
+		case 0x2B: // SW
+		{
+			armMoveAddressToReg(base, psxRegs.GPR.r);
+			recEmitLoadGPR(RWARG1, base, rs);
+			recEmitLoadGPR(RWARG2, base, rt);
+			armAsm->Add(RWARG1, RWARG1, simm);
+
+			// Narrowing is the caller's job under AAPCS64, and the interpreter
+			// narrows explicitly too.
+			const void* fn;
+			switch (op)
+			{
+				case 0x28:
+					armAsm->Uxtb(RWARG2, RWARG2);
+					fn = reinterpret_cast<const void*>(&iopMemWrite8);
+					break;
+				case 0x29:
+					armAsm->Uxth(RWARG2, RWARG2);
+					fn = reinterpret_cast<const void*>(&iopMemWrite16);
+					break;
+				default:
+					fn = reinterpret_cast<const void*>(&iopMemWrite32);
+					break;
+			}
+			armEmitCall(fn);
+			return true;
+		}
+
 		default:
 			return false;
 	}

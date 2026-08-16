@@ -111,7 +111,7 @@ because a 15,000-line PR does not get reviewed.
 | 2a | Platform capability gate (per-CPU `Is*RecompilerAvailable`) | **done** | — |
 | 2b | Non-fatal JIT memory allocation | **blocked** — see §4.1 | 2a, SW renderer + VIF fallbacks |
 | 2c | Shared codegen infrastructure: block cache, branch patching, dispatch, entry/exit | **done** | 1 |
-| 3 | IOP recompiler (`iR3000A`) — first end-to-end proof that recompiled code runs | **first cut done** — boots the BIOS; opcodes still delegate to the interpreter | 2c |
+| 3 | IOP recompiler (`iR3000A`) — first end-to-end proof that recompiled code runs | **in progress** — boots the BIOS; 29 of ~60 opcodes native, see §3.1 | 2c |
 | 4 | vtlb slow-path emitters (`vtlb_DynGenRead`/`Write`, dispatchers) | planned | 2c |
 | 5 | EE recompiler core: branches, load/store, mult/div | planned | 4 |
 | 6 | Fastmem + `vtlb_DynBackpatchLoadStore` | planned | 5 |
@@ -122,6 +122,38 @@ because a 15,000-line PR does not get reviewed.
 | 11 | Reword the `CMakeLists.txt` ARM64 warning | planned | 3–9 |
 
 Step 11 is deliberately last. The warning is load-bearing user communication, not decoration.
+
+### 3.1 IOP opcode coverage
+
+Everything not listed as native still runs correctly — it falls through to the interpreter's
+handler. This table is the fine-grained progress tracker for step 3.
+
+| Group | Native | Still interpreted |
+|---|---|---|
+| Shifts | SLL, SRL, SRA, SLLV, SRLV, SRAV | — |
+| Arithmetic (reg) | ADDU, SUBU | ADD, SUB *(trap on overflow)* |
+| Logic (reg) | AND, OR, XOR, NOR | — |
+| Compare (reg) | SLT, SLTU | — |
+| Arithmetic (imm) | ADDIU | ADDI *(traps)* |
+| Logic (imm) | ANDI, ORI, XORI | — |
+| Compare (imm) | SLTI, SLTIU | — |
+| Upper immediate | LUI | — |
+| Loads | LB, LBU, LH, LHU, LW | LWL, LWR |
+| Stores | SB, SH, SW | SWL, SWR |
+| Mul/div | — | MULT, MULTU, DIV, DIVU, MFHI, MFLO, MTHI, MTLO |
+| Branches and jumps | — | all *(need delay-slot handling)* |
+| Coprocessor | — | all |
+
+Two rules govern what may be claimed natively, and both are asserted by
+`TrappingAndMemoryOpsAreNotClaimed`:
+
+- **Nothing that traps.** ADD/ADDI/SUB raise on signed overflow. A native version that ignored
+  that would be wrong in a way no boot test would reveal.
+- **Nothing that redirects control flow.** Compiled code writes `pc` before each instruction, so
+  a flow-changing instruction has to end the block (`IsBlockEnd()`), and a native implementation
+  would additionally have to run the delay slot itself the way `doBranch()` does.
+
+Every native opcode is covered by a differential test against the interpreter — see §5.
 
 ---
 

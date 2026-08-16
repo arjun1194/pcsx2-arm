@@ -15,6 +15,8 @@
 #include "arm64/AsmHelpers.h"
 #include "arm64/iR3000A.h"
 
+#include "IopMem.h"
+#include "Memory.h"
 #include "R3000A.h"
 
 #include <gtest/gtest.h>
@@ -90,8 +92,13 @@ namespace
 		void RunNative(u32 code, const GprState& in, GprState& out)
 		{
 			s_test_code = code;
+			// Native loads and stores call into the IOP memory handlers, which
+			// clobbers LR. Compiled blocks save it in their prologue; this wrapper
+			// has to do the same or the return goes to a clobbered address.
 			const auto fn = ArmJitTest::Generate<void (*)()>(m_buffer, []() {
+				armAsm->Stp(a64::x29, a64::lr, a64::MemOperand(a64::sp, -16, a64::PreIndex));
 				iopRecEmitNativeOp(s_test_code);
+				armAsm->Ldp(a64::x29, a64::lr, a64::MemOperand(a64::sp, 16, a64::PostIndex));
 				armAsm->Ret();
 			});
 
@@ -125,7 +132,9 @@ namespace
 			bool supported = false;
 			s_supported_out = &supported;
 			ArmJitTest::Generate<void (*)()>(m_buffer, []() {
+				armAsm->Stp(a64::x29, a64::lr, a64::MemOperand(a64::sp, -16, a64::PreIndex));
 				*s_supported_out = iopRecEmitNativeOp(s_test_code);
+				armAsm->Ldp(a64::x29, a64::lr, a64::MemOperand(a64::sp, 16, a64::PostIndex));
 				armAsm->Ret();
 			});
 			return supported;
@@ -141,6 +150,50 @@ namespace
 
 	// Registers exercised as operands, including r0 in both roles.
 	constexpr u32 OPERANDS[] = {0, 1, 2, 3, 4, 5, 7, 9};
+
+	// Loads and stores call into the IOP memory handlers, so they need the memory
+	// map. Built once for the whole binary; the arithmetic tests above do not need
+	// it and must not pay for it.
+	// Loads and stores call into the IOP memory handlers, so they need the memory
+	// map. It is built once for the whole binary and released again on the way
+	// out: leaving it allocated leaves globals that the emulator normally tears
+	// down, and their destructors run against a half-dismantled process at exit.
+	struct IopMemoryOwner
+	{
+		bool ok = false;
+
+		IopMemoryOwner()
+		{
+			if (!SysMemory::Allocate())
+				return;
+
+			iopMemReset();
+
+			// iopMemWrite*() invalidates recompiled code through psxCpu->Clear(),
+			// so the provider pointer has to be set even though nothing is being
+			// recompiled here. The emulator does this in UpdateCPUImplementations().
+			psxCpu = &psxInt;
+
+			// Writes are dropped while the cache-isolate bit is set.
+			psxRegs.CP0.n.Status &= ~0x10000u;
+			ok = true;
+		}
+
+		~IopMemoryOwner()
+		{
+			if (ok)
+				SysMemory::Release();
+		}
+	};
+
+	bool EnsureIopMemory()
+	{
+		static const IopMemoryOwner owner;
+		return owner.ok;
+	}
+
+	// Somewhere inside IOP RAM, clear of the low vectors.
+	constexpr u32 TEST_RAM_BASE = 0x00010000;
 } // namespace
 
 TEST_F(IopRecompilerTest, SpecialArithmeticAndLogicMatchInterpreter)
@@ -237,18 +290,91 @@ TEST_F(IopRecompilerTest, LuiMatchesInterpreter)
 	}
 }
 
+TEST_F(IopRecompilerTest, LoadsMatchInterpreter)
+{
+	if (!EnsureIopMemory())
+		GTEST_SKIP() << "Could not allocate IOP memory.";
+
+	// A pattern with the high bit set in every width, so sign versus zero
+	// extension is visible in the result.
+	iopMemWrite32(TEST_RAM_BASE, 0xF08192A3u);
+	iopMemWrite32(TEST_RAM_BASE + 4, 0x01020304u);
+
+	GprState seed = SeedState();
+	seed.r[6] = TEST_RAM_BASE;
+
+	// LB, LH, LW, LBU, LHU.
+	constexpr u32 OPS[] = {0x20, 0x21, 0x23, 0x24, 0x25};
+
+	for (u32 op : OPS)
+	{
+		// Byte and halfword loads are exercised at each valid alignment.
+		const u32 max_offset = (op == 0x23) ? 4 : ((op == 0x21 || op == 0x25) ? 6 : 7);
+		const u32 step = (op == 0x23) ? 4 : ((op == 0x21 || op == 0x25) ? 2 : 1);
+
+		for (u32 offset = 0; offset <= max_offset; offset += step)
+		{
+			ExpectMatchesInterpreter(EncodeImmediate(op, 6, 20, static_cast<u16>(offset)), seed);
+
+			// rt == r0: the value is discarded, but the read must still happen.
+			ExpectMatchesInterpreter(EncodeImmediate(op, 6, 0, static_cast<u16>(offset)), seed);
+		}
+	}
+}
+
+TEST_F(IopRecompilerTest, StoresMatchInterpreter)
+{
+	if (!EnsureIopMemory())
+		GTEST_SKIP() << "Could not allocate IOP memory.";
+
+	GprState seed = SeedState();
+	seed.r[6] = TEST_RAM_BASE;
+
+	// SB, SH, SW.
+	constexpr u32 OPS[] = {0x28, 0x29, 0x2B};
+
+	for (u32 op : OPS)
+	{
+		for (u32 rt : OPERANDS)
+		{
+			const u32 code = EncodeImmediate(op, 6, rt, 0);
+			ASSERT_TRUE(iopRecEmitNativeOpIsSupported(code));
+
+			// Run each path from an identical memory state and compare what
+			// landed, since the effect of a store is in memory, not registers.
+			constexpr u32 SENTINEL = 0x5A5A5A5Au;
+
+			iopMemWrite32(TEST_RAM_BASE, SENTINEL);
+			GprState unused{};
+			RunInterpreter(code, seed, unused);
+			const u32 interp_mem = iopMemRead32(TEST_RAM_BASE);
+
+			iopMemWrite32(TEST_RAM_BASE, SENTINEL);
+			RunNative(code, seed, unused);
+			const u32 native_mem = iopMemRead32(TEST_RAM_BASE);
+
+			EXPECT_EQ(native_mem, interp_mem)
+				<< "memory diverged for instruction 0x" << std::hex << code;
+		}
+	}
+}
+
 TEST_F(IopRecompilerTest, TrappingAndMemoryOpsAreNotClaimed)
 {
-	// These must fall through to the interpreter. ADD/ADDI/SUB trap on signed
-	// overflow, and loads and stores go through the IOP memory handlers; claiming
-	// any of them natively would silently drop that behaviour.
+	// ADD, ADDI and SUB trap on signed overflow. Claiming them natively would
+	// silently drop the trap, so they have to stay with the interpreter until the
+	// overflow path is implemented.
 	EXPECT_FALSE(iopRecEmitNativeOpIsSupported(EncodeImmediate(0x08, 1, 2, 1))); // ADDI
 	EXPECT_FALSE(iopRecEmitNativeOpIsSupported(EncodeSpecial(1, 2, 3, 0, 0x20))); // ADD
 	EXPECT_FALSE(iopRecEmitNativeOpIsSupported(EncodeSpecial(1, 2, 3, 0, 0x22))); // SUB
-	EXPECT_FALSE(iopRecEmitNativeOpIsSupported(EncodeImmediate(0x23, 1, 2, 0))); // LW
-	EXPECT_FALSE(iopRecEmitNativeOpIsSupported(EncodeImmediate(0x2B, 1, 2, 0))); // SW
 
-	// Nor may anything that redirects control flow.
+	// Nor may anything that redirects control flow -- IsBlockEnd() ends the block
+	// on these, and a native implementation would have to handle the delay slot.
 	EXPECT_FALSE(iopRecEmitNativeOpIsSupported(EncodeImmediate(0x04, 1, 2, 0))); // BEQ
 	EXPECT_FALSE(iopRecEmitNativeOpIsSupported(EncodeSpecial(1, 0, 0, 0, 0x08))); // JR
+
+	// The unaligned load/store family reads a word and merges it, which is not
+	// implemented natively yet.
+	EXPECT_FALSE(iopRecEmitNativeOpIsSupported(EncodeImmediate(0x22, 1, 2, 0))); // LWL
+	EXPECT_FALSE(iopRecEmitNativeOpIsSupported(EncodeImmediate(0x26, 1, 2, 0))); // LWR
 }
