@@ -429,6 +429,73 @@ TEST_F(IopRecompilerTest, StoresMatchInterpreter)
 	}
 }
 
+TEST_F(IopRecompilerTest, UnalignedLoadsMatchInterpreter)
+{
+	if (!EnsureIopMemory())
+		GTEST_SKIP() << "Could not allocate IOP memory.";
+
+	iopMemWrite32(TEST_RAM_BASE, 0x12345678u);
+	iopMemWrite32(TEST_RAM_BASE + 4, 0x9ABCDEF0u);
+
+	GprState seed = SeedState();
+	seed.r[6] = TEST_RAM_BASE;
+
+	// LWL and LWR merge into the existing register value, so rt has to start with
+	// something recognisable rather than zero.
+	seed.r[20] = 0xAABBCCDDu;
+
+	for (u32 op : {0x22u, 0x26u})
+	{
+		// Every byte alignment selects a different shift.
+		for (u32 offset = 0; offset < 8; offset++)
+		{
+			ExpectMatchesInterpreter(EncodeImmediate(op, 6, 20, static_cast<u16>(offset)), seed);
+			ExpectMatchesInterpreter(EncodeImmediate(op, 6, 0, static_cast<u16>(offset)), seed);
+		}
+	}
+}
+
+TEST_F(IopRecompilerTest, UnalignedStoresMatchInterpreter)
+{
+	if (!EnsureIopMemory())
+		GTEST_SKIP() << "Could not allocate IOP memory.";
+
+	GprState seed = SeedState();
+	seed.r[6] = TEST_RAM_BASE;
+	seed.r[20] = 0xAABBCCDDu;
+
+	for (u32 op : {0x2Au, 0x2Eu})
+	{
+		for (u32 offset = 0; offset < 8; offset++)
+		{
+			const u32 code = EncodeImmediate(op, 6, 20, static_cast<u16>(offset));
+			ASSERT_TRUE(iopRecEmitNativeOpIsSupported(code));
+
+			// A store merges with what is already in memory, so both runs start
+			// from the same two words.
+			const auto seed_memory = []() {
+				iopMemWrite32(TEST_RAM_BASE, 0x12345678u);
+				iopMemWrite32(TEST_RAM_BASE + 4, 0x9ABCDEF0u);
+			};
+
+			GprState unused{};
+
+			seed_memory();
+			RunInterpreter(code, seed, unused);
+			const u32 interp_lo = iopMemRead32(TEST_RAM_BASE);
+			const u32 interp_hi = iopMemRead32(TEST_RAM_BASE + 4);
+
+			seed_memory();
+			RunNative(code, seed, unused);
+
+			EXPECT_EQ(iopMemRead32(TEST_RAM_BASE), interp_lo)
+				<< "memory diverged for instruction 0x" << std::hex << code;
+			EXPECT_EQ(iopMemRead32(TEST_RAM_BASE + 4), interp_hi)
+				<< "adjacent word diverged for instruction 0x" << std::hex << code;
+		}
+	}
+}
+
 TEST_F(IopRecompilerTest, TrappingAndMemoryOpsAreNotClaimed)
 {
 	// ADD, ADDI and SUB trap on signed overflow. Claiming them natively would
@@ -443,8 +510,4 @@ TEST_F(IopRecompilerTest, TrappingAndMemoryOpsAreNotClaimed)
 	EXPECT_FALSE(iopRecEmitNativeOpIsSupported(EncodeImmediate(0x04, 1, 2, 0))); // BEQ
 	EXPECT_FALSE(iopRecEmitNativeOpIsSupported(EncodeSpecial(1, 0, 0, 0, 0x08))); // JR
 
-	// The unaligned load/store family reads a word and merges it, which is not
-	// implemented natively yet.
-	EXPECT_FALSE(iopRecEmitNativeOpIsSupported(EncodeImmediate(0x22, 1, 2, 0))); // LWL
-	EXPECT_FALSE(iopRecEmitNativeOpIsSupported(EncodeImmediate(0x26, 1, 2, 0))); // LWR
 }

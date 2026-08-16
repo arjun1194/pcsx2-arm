@@ -452,6 +452,97 @@ bool iopRecEmitNativeOp(u32 code)
 			return true;
 		}
 
+		case 0x22: // LWL
+		case 0x26: // LWR
+		case 0x2A: // SWL
+		case 0x2E: // SWR
+		{
+			// All four read the aligned word containing the address and merge it
+			// with the register by a shift derived from the low address bits.
+			//
+			// The read clobbers every caller-saved register, so the address and
+			// shift are recomputed afterwards from rs rather than kept live. That
+			// costs a few instructions and avoids having to preserve anything
+			// across the call.
+			const a64::Register& shift = RWARG2;
+			const a64::Register& mask = RWARG4;
+			const a64::Register& value = a64::w4;
+			const a64::Register& inv_shift = a64::w5;
+
+			armMoveAddressToReg(base, psxRegs.GPR.r);
+			recEmitLoadGPR(RWARG1, base, rs);
+			armAsm->Add(RWARG1, RWARG1, simm);
+			armAsm->And(RWARG1, RWARG1, ~3);
+			armEmitCall(reinterpret_cast<const void*>(&iopMemRead32));
+			// RWRET now holds the aligned word.
+
+			armMoveAddressToReg(base, psxRegs.GPR.r);
+			recEmitLoadGPR(shift, base, rs);
+			armAsm->Add(shift, shift, simm);
+			armAsm->And(shift, shift, 3);
+			armAsm->Lsl(shift, shift, 3); // shift = (addr & 3) * 8
+
+			armAsm->Mov(inv_shift, 24);
+			armAsm->Sub(inv_shift, inv_shift, shift); // 24 - shift
+
+			if (op == 0x22 || op == 0x26)
+			{
+				// Loads discard the result when rt is r0, but the read above still
+				// happened, matching the interpreter.
+				if (rt == 0)
+					return true;
+
+				recEmitLoadGPR(value, base, rt);
+
+				if (op == 0x22) // LWL: (rt & (0x00ffffff >> shift)) | (mem << (24 - shift))
+				{
+					armAsm->Mov(mask, 0x00FFFFFFu);
+					armAsm->Lsr(mask, mask, shift);
+					armAsm->And(value, value, mask);
+					armAsm->Lsl(RWRET, RWRET, inv_shift);
+				}
+				else // LWR: (rt & (0xffffff00 << (24 - shift))) | (mem >> shift)
+				{
+					armAsm->Mov(mask, 0xFFFFFF00u);
+					armAsm->Lsl(mask, mask, inv_shift);
+					armAsm->And(value, value, mask);
+					armAsm->Lsr(RWRET, RWRET, shift);
+				}
+
+				armAsm->Orr(value, value, RWRET);
+				recEmitStoreGPR(value, base, rt);
+				return true;
+			}
+
+			recEmitLoadGPR(value, base, rt);
+
+			if (op == 0x2A) // SWL: (rt >> (24 - shift)) | (mem & (0xffffff00 << shift))
+			{
+				armAsm->Mov(mask, 0xFFFFFF00u);
+				armAsm->Lsl(mask, mask, shift);
+				armAsm->And(RWRET, RWRET, mask);
+				armAsm->Lsr(value, value, inv_shift);
+			}
+			else // SWR: (rt << shift) | (mem & (0x00ffffff >> (24 - shift)))
+			{
+				armAsm->Mov(mask, 0x00FFFFFFu);
+				armAsm->Lsr(mask, mask, inv_shift);
+				armAsm->And(RWRET, RWRET, mask);
+				armAsm->Lsl(value, value, shift);
+			}
+
+			armAsm->Orr(value, value, RWRET);
+
+			// Rebuild the aligned address for the store's first argument. `value`
+			// is in w4, which nothing below touches.
+			recEmitLoadGPR(RWARG1, base, rs);
+			armAsm->Add(RWARG1, RWARG1, simm);
+			armAsm->And(RWARG1, RWARG1, ~3);
+			armAsm->Mov(RWARG2, value);
+			armEmitCall(reinterpret_cast<const void*>(&iopMemWrite32));
+			return true;
+		}
+
 		case 0x28: // SB
 		case 0x29: // SH
 		case 0x2B: // SW
