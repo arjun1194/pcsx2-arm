@@ -332,6 +332,44 @@ bool armIsCalleeSavedRegister(int reg)
 	return (reg >= 19);
 }
 
+bool armPatchBranch(void* branch_address, const void* target)
+{
+	u32 insn;
+	std::memcpy(&insn, branch_address, sizeof(insn));
+
+	const s64 displacement = GetPCDisplacement(branch_address, target);
+
+	u32 patched;
+	if ((insn & 0xFC000000u) == 0x14000000u || (insn & 0xFC000000u) == 0x94000000u)
+	{
+		// B / BL: 26-bit signed offset in the low bits.
+		if (!vixl::IsInt26(displacement))
+			return false;
+
+		patched = (insn & 0xFC000000u) | (static_cast<u32>(displacement) & 0x03FFFFFFu);
+	}
+	else if ((insn & 0xFF000010u) == 0x54000000u)
+	{
+		// B.cond: 19-bit signed offset at [23:5], condition preserved in [3:0].
+		if (!vixl::IsInt19(displacement))
+			return false;
+
+		patched = (insn & 0xFF00001Fu) | ((static_cast<u32>(displacement) & 0x0007FFFFu) << 5);
+	}
+	else
+	{
+		return false;
+	}
+
+	// Depth-counted, so nesting inside an open block is safe.
+	HostSys::BeginCodeWrite();
+	std::memcpy(branch_address, &patched, sizeof(patched));
+	HostSys::EndCodeWrite();
+
+	HostSys::FlushInstructionCache(branch_address, sizeof(patched));
+	return true;
+}
+
 vixl::aarch64::MemOperand armOffsetMemOperand(const vixl::aarch64::MemOperand& op, s64 offset)
 {
 	pxAssert(op.GetBaseRegister().IsValid() && op.GetAddrMode() == vixl::aarch64::Offset && op.GetShift() == vixl::aarch64::NO_SHIFT);

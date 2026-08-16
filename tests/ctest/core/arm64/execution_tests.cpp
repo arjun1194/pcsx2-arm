@@ -75,6 +75,11 @@ namespace
 
 	u32 s_load_target = 0xDEADBEEFu;
 
+	// Emitted-code addresses stashed for armPatchBranch tests, since the emit
+	// callbacks have to stay captureless.
+	u8* s_branch_site = nullptr;
+	u8* s_path_b = nullptr;
+
 	// Fixture so a failure to obtain JIT memory is reported once, clearly, rather
 	// than as a crash inside generated code.
 	class ArmExecutionTest : public ::testing::Test
@@ -235,6 +240,95 @@ TEST_F(ArmExecutionTest, CondBranchTakesBothPaths)
 
 	EXPECT_EQ(fn(0), 1);
 	EXPECT_EQ(fn(7), 2);
+}
+
+TEST_F(ArmExecutionTest, PatchBranchRetargetsAnUnconditionalBranch)
+{
+	// This is what block linking does: emit a branch to a provisional target, then
+	// rewrite it once the real target has been compiled.
+	const auto fn = Generate<int (*)()>(m_buffer, []() {
+		s_branch_site = armGetCurrentCodePointer();
+		{
+			a64::SingleEmissionCheckScope guard(armAsm);
+			armAsm->b(1); // initially falls into path A, one instruction ahead
+		}
+
+		armAsm->Mov(RWRET, 1);
+		armAsm->Ret();
+
+		s_path_b = armGetCurrentCodePointer();
+		armAsm->Mov(RWRET, 2);
+		armAsm->Ret();
+	});
+
+	ASSERT_EQ(fn(), 1);
+
+	ASSERT_TRUE(armPatchBranch(s_branch_site, s_path_b));
+	EXPECT_EQ(fn(), 2);
+}
+
+TEST_F(ArmExecutionTest, PatchBranchRetargetsAConditionalBranch)
+{
+	// B.cond keeps its condition in the low bits, so a patch that rebuilt the word
+	// carelessly would silently invert or drop the condition.
+	// Uses NE rather than EQ, and puts a distinct not-taken path immediately after
+	// the branch. EQ encodes as zero, so a patch that dropped the condition bits
+	// would still read as EQ and the test would pass against broken code; and if
+	// the branch merely targeted the next instruction, taken and not-taken would be
+	// indistinguishable.
+	const auto fn = Generate<int (*)()>(m_buffer, []() {
+		armAsm->Mov(RWARG2, 0);
+		armAsm->Cmp(RWARG2, 1); // 0 != 1, so NE holds
+
+		s_branch_site = armGetCurrentCodePointer();
+		{
+			a64::SingleEmissionCheckScope guard(armAsm);
+			// +3 instructions: over both of the not-taken path's instructions, into
+			// path A. +2 would land on that path's RET.
+			armAsm->b(3, a64::ne);
+		}
+
+		// Reached only if the condition was corrupted.
+		armAsm->Mov(RWRET, 9);
+		armAsm->Ret();
+
+		armAsm->Mov(RWRET, 1);
+		armAsm->Ret();
+
+		s_path_b = armGetCurrentCodePointer();
+		armAsm->Mov(RWRET, 2);
+		armAsm->Ret();
+	});
+
+	ASSERT_EQ(fn(), 1);
+
+	ASSERT_TRUE(armPatchBranch(s_branch_site, s_path_b));
+	EXPECT_EQ(fn(), 2);
+}
+
+TEST_F(ArmExecutionTest, PatchBranchRefusesOutOfRangeTargets)
+{
+	const auto fn = Generate<int (*)()>(m_buffer, []() {
+		s_branch_site = armGetCurrentCodePointer();
+		{
+			a64::SingleEmissionCheckScope guard(armAsm);
+			armAsm->b(1);
+		}
+
+		armAsm->Mov(RWRET, 1);
+		armAsm->Ret();
+	});
+
+	// Far outside B's +/-128MB reach. The branch must be left alone so the caller
+	// can fall back to an indirect jump.
+	const void* far_target = reinterpret_cast<const void*>(uintptr_t(0x0000123456789000ULL));
+	EXPECT_FALSE(armPatchBranch(s_branch_site, far_target));
+	EXPECT_EQ(fn(), 1);
+
+	// A non-branch instruction is likewise refused rather than corrupted.
+	u8* const not_a_branch = s_branch_site + 4;
+	EXPECT_FALSE(armPatchBranch(not_a_branch, s_branch_site));
+	EXPECT_EQ(fn(), 1);
 }
 
 TEST_F(ArmExecutionTest, ConstantPoolJumpTrampolineReachesItsTarget)
