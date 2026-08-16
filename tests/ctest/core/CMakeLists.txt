@@ -4,6 +4,14 @@ add_pcsx2_test(core_test
 	StubHost.cpp
 )
 
+if(ARCH_ARM64)
+	target_sources(core_test PRIVATE
+		arm64/codegen_tests.cpp
+		arm64/codegen_tests.h
+		arm64/codegen_tests_main.cpp
+	)
+endif()
+
 set(multi_isa_sources
 	GS/swizzle_test_main.cpp
 )
