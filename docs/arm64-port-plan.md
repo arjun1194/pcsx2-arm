@@ -109,7 +109,7 @@ because a 15,000-line PR does not get reviewed.
 | 1 | ARM64 codegen test harness | **done** | — |
 | 2a | Platform capability gate (`AreRecompilersAvailable`) | **done** | — |
 | 2b | Non-fatal JIT memory allocation | **blocked** — see §4.1 | 2a, SW renderer + VIF fallbacks |
-| 2c | Shared codegen infrastructure: register allocation, block cache, dispatcher, thunk/trampoline emission | planned | 1 |
+| 2c | Shared codegen infrastructure: register allocation, block cache, dispatcher, thunk/trampoline emission | **in progress** — execution test substrate landed | 1 |
 | 3 | IOP recompiler (`iR3000A`) — first end-to-end proof that recompiled code runs | planned | 2c |
 | 4 | vtlb slow-path emitters (`vtlb_DynGenRead`/`Write`, dispatchers) | planned | 2c |
 | 5 | EE recompiler core: branches, load/store, mult/div | planned | 4 |
@@ -188,10 +188,16 @@ Three tiers, as originally planned, with one addition learned from steps 1–2a.
    instruction words. See `tests/ctest/core/arm64/`. Host-OS independent: the harness drives
    `MacroAssembler` directly rather than going through `armStartBlock()`/`armEndBlock()`, so it
    does not need JIT memory and runs anywhere.
-2. **Differential testing against the interpreter** — the highest-value technique available.
+2. **Execution tests** — generate into real JIT memory via `armStartBlock()`/`armEndBlock()` and
+   call the result. See `tests/ctest/core/arm64/execution_tests.cpp`. This is what covers W^X
+   toggling, cache maintenance, and prologue/epilogue balance; an encoding test cannot reach any
+   of it, and on ARM64 the instruction cache is not coherent, so correct bytes in memory and
+   correct instructions executing are separate claims. Confirmed working on an ad-hoc signed
+   test binary — `MAP_JIT` does not need an explicit entitlement for this.
+3. **Differential testing against the interpreter** — the highest-value technique available.
    PCSX2 ships working interpreters for all three CPUs; run identical guest code through both
    and compare register/memory state. Build this during step 2c so every later step benefits.
-3. **Game compatibility runs** — the real bar, and mostly manual. `pcsx2-gsrunner` supports
+4. **Game compatibility runs** — the real bar, and mostly manual. `pcsx2-gsrunner` supports
    automated GS regression runs.
 
 **Verify expected encodings against an independent assembler.** Deriving them by hand is
