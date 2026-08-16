@@ -108,7 +108,7 @@ because a 15,000-line PR does not get reviewed.
 |---|---|---|---|
 | 1 | ARM64 codegen test harness | **done** | — |
 | 2a | Platform capability gate (`AreRecompilersAvailable`) | **done** | — |
-| 2b | Non-fatal JIT memory allocation | planned | 2a |
+| 2b | Non-fatal JIT memory allocation | **blocked** — see §4.1 | 2a, SW renderer + VIF fallbacks |
 | 2c | Shared codegen infrastructure: register allocation, block cache, dispatcher, thunk/trampoline emission | planned | 1 |
 | 3 | IOP recompiler (`iR3000A`) — first end-to-end proof that recompiled code runs | planned | 2c |
 | 4 | vtlb slow-path emitters (`vtlb_DynGenRead`/`Write`, dispatchers) | planned | 2c |
@@ -140,6 +140,35 @@ Most of what the original plan listed as "platform abstraction to be written" al
 
 What was genuinely missing is the **capability query**, added in step 2a as
 `AreRecompilersAvailable()` in `pcsx2/Config.h`.
+
+### 4.1 Why "run without JIT memory" is not a small change
+
+Step 2b was attempted and reverted. The intent was to let a host that refuses JIT memory fall
+back to the interpreters instead of failing to launch, by making the code-region mapping
+non-fatal and feeding the result into `AreRecompilersAvailable()`.
+
+That is not sufficient, because **the EE/VU/IOP recompilers are not the only users of the code
+region**:
+
+- `GS/Renderers/Common/GSFunctionMap.cpp` takes `SysMemory::GetSWRec()` for the software
+  renderer's runtime code generator. That file is in `Renderers/Common`, not `x86`, and the
+  ARM64 software rasterizer (`GSDrawScanlineCodeGenerator.arm64.cpp`) is already working.
+- The VIF unpack recompiler takes `SysMemory::GetVIFUnpackRec()`, and `pcsx2/arm64/Vif_Dynarec.cpp`
+  is likewise already working on ARM64.
+
+So dropping the code region breaks two subsystems that function on ARM64 *today*, independently
+of the CPU recompilers. This was confirmed empirically: forcing the JIT reservation to fail made
+startup stop immediately after the fallback warning rather than continuing to the interpreters.
+
+Making PCSX2 genuinely runnable without executable memory therefore requires non-JIT paths for
+the software renderer and the VIF unpack, which is a much larger piece of work than the CPU
+recompiler gate. It is worth doing for iOS, but it is its own project and should not be smuggled
+into the recompiler port. Until then, JIT memory stays a hard requirement and allocation failure
+stays fatal.
+
+Note also that data and code are reserved as a *single* `MAP_JIT` region
+(`MainSize + CodeSize`), so on a JIT-forbidden host the entire reservation fails — there is no
+partial-success state to recover from without restructuring the reservation itself.
 
 ### Note on probing for JIT support
 
